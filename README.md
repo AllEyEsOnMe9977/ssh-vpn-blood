@@ -8,6 +8,42 @@ Native Windows desktop rewrite of `ssh-vpn-client` in the **Blood** programming 
 - **`ssh-vpn-cli.exe`** — Native Windows console CLI sharing the exact same `core` Blood library (`--cli`, `--no-proxy`, `--verbose`, `--verify-host-key`, `--restore-proxy`, `--version`, `--help`).
 - **`config.json`** — Runtime configuration file (100% compatible with the Python client schema; no credentials are hardcoded in source code).
 
+## Security & Privacy
+
+Minimal SSH VPN is designed from the ground up for transparency, minimal attack surface, and safe handling of your credentials and system settings. Every safeguard below is implemented directly in this repository:
+
+| Area | Protection |
+| --- | --- |
+| **Encrypted Credentials (DPAPI)** | Saved passwords in `config.json` are encrypted per Windows user using Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN` and app-specific entropy), written atomically, protected by owner-only Windows ACLs, and zeroed in memory with `SecureZeroMemory`. Passwords are **never** passed on the `ssh.exe` command line; they are delivered through a self-invoked `SSH_ASKPASS` fast-path using a DPAPI-protected environment variable (`SSH_VPN_PASS_DPAPI`) without touching disk or logs. |
+| **Hardened OpenSSH Transport** | Prefers the official built-in Windows OpenSSH client (`C:\Windows\System32\OpenSSH\ssh.exe`), isolates user SSH config (`-F NUL`), disables `ForwardAgent`, `ForwardX11`, `PermitLocalCommand`, and `ControlMaster`, enforces `IdentitiesOnly=yes`, terminates option parsing with `--`, rejects argument-injection characters, and supports optional TOFU `known_hosts` host-key verification (immediately halting reconnects on a host-key mismatch). |
+| **Loopback-Only Proxy & Leak Protection** | Local SOCKS5 and HTTP proxies bind exclusively to `127.0.0.1` (unreachable from your LAN), block loopback SSRF/self-loop requests (`403 Forbidden`), strip proxy auth headers (`Proxy-Authorization`, `Proxy-Authenticate`, `Proxy-Connection`), enforce strict HTTP validation with bounded concurrency (`256` slots), and resolve DNS remotely over SOCKS5 (`ATYP=0x03`). |
+| **Safe System Proxy Lifecycle** | Original `HKCU` Internet Settings are backed up atomically to `proxy_backup.json` before enabling VPN mode, restored cleanly on exit, and automatically recovered on the next launch if interrupted. `ssh.exe` runs inside a Windows Job Object so no orphan tunnel process survives a crash. |
+| **Zero Telemetry & Redacted Logs** | No analytics, tracking, or background phone-home requests. `usage.json` stores only local byte/quota counters (zero secrets). Session logs (`logs\`) use owner-only ACLs, scrub control characters, and actively redact your current password. |
+| **Transparent Build & Safe Updates** | Native executable linking **only** built-in Windows OS libraries (zero third-party DLLs, no Python runtime). Releases include `SHA256SUMS.txt` and are reproducible via `scripts/release.ps1`. The optional update checker only contacts GitHub when you click the Update button, uses OS Schannel TLS 1.2/1.3, strictly validates URLs against `https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/`, and never auto-downloads or auto-executes files. |
+
+> **Transparency Notes:**
+> - **Host-Key Verification:** Enable **Verify SSH host key (TOFU `known_hosts`)** on untrusted networks. It is off by default for compatibility with dynamic/rotating proxy servers.
+> - **Windows SmartScreen:** Release binaries are currently unsigned (no commercial Authenticode certificate), so Windows SmartScreen may warn on first run. Verify your download against `SHA256SUMS.txt` or build directly from source.
+
+<div dir="rtl">
+
+## امنیت و حریم خصوصی
+
+برنامه **Minimal SSH VPN** با تمرکز بر شفافیت کد، حداقل سطح حمله و محافظت از اطلاعات کاربری و تنظیمات ویندوز شما طراحی شده است. تمامی موارد زیر به صورت واقعی در سورس همین مخزن پیاده‌سازی شده‌اند:
+
+- **رمزگذاری امن اطلاعات ورود (Windows DPAPI):** رمز عبور ذخیره‌شده در فایل `config.json` با استفاده از Windows DPAPI (تابع `CryptProtectData` با پرچم `CRYPTPROTECT_UI_FORBIDDEN` و entropy اختصاصی برنامه) برای همان کاربر ویندوز رمزگذاری می‌شود، به صورت اتمی ذخیره می‌گردد، با دسترسی انحصاری مالک (owner-only ACL) محافظت می‌شود و در حافظه با `SecureZeroMemory` پاک‌سازی می‌گردد. رمز عبور **هرگز** در آرگومان‌های خط فرمان `ssh.exe` قرار نمی‌گیرد و از طریق مسیر سریع `SSH_ASKPASS` و متغیر محیطی رمزگذاری‌شده (`SSH_VPN_PASS_DPAPI`) بدون نوشتن روی دیسک یا لاگ منتقل می‌شود.
+- **انتقال امن و سخت‌سازی‌شده OpenSSH:** برنامه کلاینت رسمی و پیش‌فرض ویندوز (`C:\Windows\System32\OpenSSH\ssh.exe`) را در اولویت قرار می‌دهد، تنظیمات کاربر را با `-F NUL` ایزوله می‌کند، قابلیت‌های `ForwardAgent`، `ForwardX11`، `PermitLocalCommand` و `ControlMaster` را غیرفعال می‌کند، `IdentitiesOnly=yes` را اعمال می‌کند، با `--` از تزریق آرگومان جلوگیری می‌کند و از تایید اختیاری کلید میزبان (TOFU `known_hosts`) پشتیبانی می‌کند (که در صورت مغایرت کلید، اتصال مجدد را فوراً متوقف می‌کند).
+- **پروکسی محلی انحصاری و جلوگیری از نشت:** پروکسی‌های SOCKS5 و HTTP فقط روی آدرس محلی `127.0.0.1` اجرا می‌شوند (از شبکه محلی/LAN قابل دسترسی نیستند)، درخواست‌های لوپ‌بک SSRF و حلقه‌های داخلی را با `403 Forbidden` مسدود می‌کنند، هدرهای احراز هویت پروکسی (`Proxy-Authorization`، `Proxy-Authenticate` و `Proxy-Connection`) را حذف می‌کنند، اعتبارسنجی دقیق HTTP با حداکثر `256` اتصال همزمان دارند و نام دامنه‌ها را از طریق SOCKS5 (`ATYP=0x03`) به صورت ریموت resolve می‌کنند.
+- **مدیریت ایمن پروکسی سیستم ویندوز:** قبل از فعال‌سازی حالت VPN، تنظیمات اصلی `HKCU` به صورت اتمی در `proxy_backup.json` ذخیره می‌شود، هنگام خروج به درستی بازگردانده می‌شود و در صورت قطع ناگهانی، در اجرای بعدی به صورت خودکار بازیابی می‌گردد. فرآیند `ssh.exe` نیز داخل یک Windows Job Object اجرا می‌شود تا در صورت کرش، هیچ فرآیند یتیمی باقی نماند.
+- **بدون تله‌متری و همراه با سانسور لاگ‌ها:** هیچ‌گونه ردیابی، آمارگیری یا ارتباط مخفیانه در پس‌زمینه وجود ندارد. فایل `usage.json` فقط آمار محلی حجم و مصرف را نگه می‌دارد (بدون هیچ اطلاعات حساسی). پوشه گزارش‌ها (`logs\`) دارای دسترسی انحصاری مالک است، کاراکترهای کنترلی را پاک‌سازی می‌کند و رمز عبور فعلی را به صورت فعال در لاگ‌ها مخفی (`redacted`) می‌سازد.
+- **ساخت شفاف، بدون DLL شخص ثالث و به‌روزرسانی ایمن:** فایل اجرایی بومی به زبان Blood است و **فقط** به کتابخانه‌های داخلی ویندوز متصل می‌شود (بدون هیچ DLL جانبی یا نیاز به Python). هر نسخه انتشار روی GitHub شامل فایل `SHA256SUMS.txt` است و با اسکریپت `scripts/release.ps1` قابل بازتولید می‌باشد. بخش بررسی به‌روزرسانی فقط هنگام کلیک کاربر به GitHub متصل می‌شود، از TLS 1.2/1.3 داخلی ویندوز (Schannel) استفاده می‌کند، آدرس‌ها را صرفاً با پیشوند `https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/` تایید می‌کند و هیچ فایلی را به صورت خودکار دانلود یا اجرا نمی‌کند.
+
+> **نکات شفافیت امنیتی:**
+> - **تایید کلید میزبان (Host-Key Verification):** در شبکه‌های غیرمطمئن گزینه **Verify SSH host key (TOFU `known_hosts`)** را فعال کنید. این گزینه به دلیل سازگاری با سرورهای پروکسی پویا و متغیر، به صورت پیش‌فرض غیرفعال است.
+> - **هشدار Windows SmartScreen:** فایل‌های اجرایی منتشرشده فعلاً فاقد امضای دیجیتال تجاری (Authenticode) هستند؛ بنابراین ممکن است ویندوز در اولین اجرا هشدار SmartScreen نمایش دهد. می‌توانید سلامت فایل را با `SHA256SUMS.txt` تطبیق دهید یا برنامه را مستقیماً از سورس کامپایل کنید.
+
+</div>
+
 ## Architecture
 
 - **`core/`** — Pure Blood engine:
