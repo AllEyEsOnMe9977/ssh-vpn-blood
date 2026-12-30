@@ -8,16 +8,34 @@
 namespace gui
 
 pub const MAX_LOG_LINES: u64 = 500u64
-pub const WINDOW_W: f32 = 464.0
+pub const WINDOW_W: f32 = 476.0
 pub const WINDOW_H: f32 = 740.0
 pub const TITLEBAR_H: f32 = 36.0
 pub const CAPTION_RESERVE_W: f32 = 138.0 // 3 x 46pt Windows 11 caption buttons (- [] x)
-pub const TRAY_BTN_W: f32 = 44.0
+pub const TRAY_BTN_W: f32 = 34.0
 pub const TRAY_BTN_H: f32 = 32.0
-pub const LANG_PILL_W: f32 = 66.0
+pub const UPDATE_BTN_W: f32 = 34.0
+pub const UPDATE_BTN_H: f32 = 32.0
+pub const LANG_PILL_W: f32 = 62.0
 pub const LANG_PILL_H: f32 = 24.0
 pub const WINDOW_TITLE: str = "Minimal SSH VPN"
 pub const TOAST_DURATION_NS: u64 = 2_000_000_000u64
+
+@derive(Eq, Show)
+pub enum UpdateState {
+    Idle
+    Checking
+    UpToDate { latest: str }
+    Available { info: core.ReleaseInfo }
+    Failed { msg: str }
+}
+
+@derive(Eq, Show)
+pub enum UpdateEvent {
+    UpToDate { latest: str }
+    Available { info: core.ReleaseInfo }
+    Failed { msg: str }
+}
 
 @derive(Copy, Eq, Show)
 pub enum LogLevel {
@@ -48,6 +66,8 @@ pub enum AppAction {
     SavePrefs { language: str }
     Disconnect
     TestIp { http_port: u16 }
+    CheckUpdates
+    OpenUrl { url: str }
     OpenLogs
     HideToTray { show_balloon: bool }
     RestoreFromTray
@@ -71,6 +91,10 @@ pub enum AppMsg {
     SetLang { lang: Lang }
     ClickConnect
     ClickTestIp
+    ClickCheckUpdate
+    ClickDownloadUpdate
+    ClickOpenReleaseNotes
+    DismissUpdateBanner
     ClickMinimizeToTray
     ClickCopyProxy
     ClickCopyIp
@@ -125,6 +149,8 @@ pub struct AppState {
     pub last_usage_save_ns: u64 = 0u64
     pub logs: Vec<LogEntry> = []
     pub pending_actions: Vec<AppAction> = []
+    pub update_state: UpdateState = .Idle
+    pub update_banner_dismissed: bool = false
     pub window_locked: bool = false
     pub titlebar_configured: bool = false
 }
@@ -558,17 +584,86 @@ priv fn draw_divider(mut v: ui.View<AppMsg>, key: str) {
     v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st })
 }
 
-priv fn paint_tray_down_icon(ink: ui.Color, mut c: ui.canvas.Ctx) {
+/// Apply a completed GitHub release check result to UI state.
+pub fn apply_update_event(mut s: AppState, ev: UpdateEvent, hms: str, now_ns: u64 = 0u64) {
+    match ev {
+        .UpToDate { latest } => {
+            s.update_state = .UpToDate { latest: latest.clone() }
+            s.append_log(hms, "Already on the latest version (v$latest).")
+            s.show_toast("Up to date (v$latest)", now_ns)
+        }
+        .Available { info } => {
+            let ver = info.version.clone()
+            let url = info.page_url.clone()
+            let owned = core.ReleaseInfo {
+                version: info.version.clone()
+                tag: info.tag.clone()
+                page_url: info.page_url.clone()
+                installer_url: info.installer_url.clone()
+            }
+            s.update_state = .Available { info: owned }
+            s.update_banner_dismissed = false
+            s.append_log(hms, "Update available: v$ver ($url)")
+        }
+        .Failed { msg } => {
+            s.update_state = .Failed { msg: msg.clone() }
+            s.append_log(hms, "Warning: update check failed: $msg")
+            s.show_toast("Update check failed", now_ns)
+        }
+    }
+}
+
+priv fn paint_update_icon(ink: ui.Color, has_update: bool, mut c: ui.canvas.Ctx) {
     let st = ui.canvas.StrokeStyle { width: 1.35, ink, caps: ui.CAP_ROUND }
-    // Downward arrow stem
-    c.line(ui.canvas.Pt.new(7.0, 2.0), ui.canvas.Pt.new(7.0, 8.8), st)
-    // Arrowhead
-    c.line(ui.canvas.Pt.new(4.3, 6.2), ui.canvas.Pt.new(7.0, 8.9), st)
-    c.line(ui.canvas.Pt.new(9.7, 6.2), ui.canvas.Pt.new(7.0, 8.9), st)
-    // Open tray bracket
+    // Downward arrow into open download bracket (clearly distinct from the smaller-hyphen tray icon)
+    c.line(ui.canvas.Pt.new(7.0, 1.8), ui.canvas.Pt.new(7.0, 8.6), st)
+    c.line(ui.canvas.Pt.new(4.3, 6.0), ui.canvas.Pt.new(7.0, 8.7), st)
+    c.line(ui.canvas.Pt.new(9.7, 6.0), ui.canvas.Pt.new(7.0, 8.7), st)
     c.line(ui.canvas.Pt.new(2.2, 8.8), ui.canvas.Pt.new(2.2, 11.6), st)
     c.line(ui.canvas.Pt.new(2.2, 11.6), ui.canvas.Pt.new(11.8, 11.6), st)
     c.line(ui.canvas.Pt.new(11.8, 11.6), ui.canvas.Pt.new(11.8, 8.8), st)
+    if has_update {
+        let dot_st = ui.canvas.StrokeStyle { width: 3.4, ink: col_green(), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(11.4, 2.6), ui.canvas.Pt.new(11.41, 2.6), dot_st)
+    }
+}
+
+priv fn paint_tray_hyphen_icon(ink: ui.Color, mut c: ui.canvas.Ctx) {
+    // Smaller hyphen than Windows' native `—` Minimize button, positioned lower toward the taskbar edge.
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(4.2, 9.2), ui.canvas.Pt.new(9.8, 9.2), st)
+}
+
+priv fn draw_titlebar_update_btn(mut v: ui.View<AppMsg>, update_state: UpdateState) {
+    let checking = update_state is .Checking
+    let has_update = update_state is .Available { .. }
+    let btn_st = v.style(ui.Style {
+        bg: .Some(col_titlebar())
+        hover_bg: .Some(if checking { col_titlebar() } else if has_update { col_green_tint() } else { col_titlebar_hover() })
+        pressed_bg: .Some(col_titlebar_press())
+        opacity: if checking { 0.55 } else { 1.0 }
+    })
+    let ink = if has_update {
+        col_green()
+    } else if checking {
+        col_accent()
+    } else {
+        col_muted()
+    }
+    v.row("tb_update", ui.Box {
+        w: .Fixed(UPDATE_BTN_W)
+        h: .Fixed(UPDATE_BTN_H)
+        align: .Center
+        justify: .Center
+        style: btn_st
+    }) { mut v =>
+        if !checking {
+            v.on_click(.ClickCheckUpdate)
+        }
+        v.canvas("upd_ico", ui.Size { w: 14.0, h: 14.0 }, |mut c, _| {
+            paint_update_icon(ink, has_update, mut c)
+        })
+    }
 }
 
 priv fn draw_titlebar_tray_btn(mut v: ui.View<AppMsg>, active_vpn: bool) {
@@ -587,7 +682,7 @@ priv fn draw_titlebar_tray_btn(mut v: ui.View<AppMsg>, active_vpn: bool) {
     }) { mut v =>
         v.on_click(.ClickMinimizeToTray)
         v.canvas("tray_ico", ui.Size { w: 14.0, h: 14.0 }, |mut c, _| {
-            paint_tray_down_icon(ink, mut c)
+            paint_tray_hyphen_icon(ink, mut c)
         })
     }
 }
@@ -672,12 +767,15 @@ priv fn draw_usage_bar(mut v: ui.View<AppMsg>, used: u64, total: u64) {
 }
 
 /// Exact titlebar HTCLIENT rects matching `draw_titlebar` geometry (`[x, y, w, h]` in logical pt).
-pub fn titlebar_client_rects() -> [f32; 8] {
+/// Order: Language pill, Check-for-Updates button, Minimize-to-Tray (smaller hyphen) button.
+pub fn titlebar_client_rects() -> [f32; 12] {
     let tray_x = WINDOW_W - CAPTION_RESERVE_W - TRAY_BTN_W
-    let lang_x = tray_x - 8.0 - LANG_PILL_W
+    let upd_x = tray_x - UPDATE_BTN_W
+    let lang_x = upd_x - 6.0 - LANG_PILL_W
     let lang_y = (TRAY_BTN_H - LANG_PILL_H) * 0.5
     [
         lang_x, lang_y, LANG_PILL_W, LANG_PILL_H,
+        upd_x, 0.0, UPDATE_BTN_W, UPDATE_BTN_H,
         tray_x, 0.0, TRAY_BTN_W, TRAY_BTN_H,
     ]
 }
@@ -688,10 +786,11 @@ pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
     let root_st = v.style(ui.Style { bg: .Some(col_bg()), direction: .LeftToRight })
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // Keyboard shortcuts: Ctrl+Enter Connect/Disconnect, Ctrl+M Minimize to tray, Ctrl+T Test IP, Ctrl+L Open Logs.
+        // Keyboard shortcuts: Ctrl+Enter Connect/Disconnect, Ctrl+M Minimize to tray, Ctrl+T Test IP, Ctrl+U Check updates, Ctrl+L Open Logs.
         v.key(.Enter, ui.Mods { ctrl: true }, .ClickConnect)
         v.key(.Char { ch: 'm' }, ui.Mods { ctrl: true }, .ClickMinimizeToTray)
         v.key(.Char { ch: 't' }, ui.Mods { ctrl: true }, .ClickTestIp)
+        v.key(.Char { ch: 'u' }, ui.Mods { ctrl: true }, .ClickCheckUpdate)
         v.key(.Char { ch: 'l' }, ui.Mods { ctrl: true }, .ClickOpenLogs)
 
         // 0. Unified 36pt Titlebar (always LTR so Minimize-to-Tray sits flush left of native '—' Minimize)
@@ -729,7 +828,8 @@ pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
             v.row("tb_lang_wrap", ui.Box { w: .Hug, h: .Fixed(TRAY_BTN_H), align: .Center }) { mut v =>
                 draw_lang_toggle(mut v, l)
             }
-            v.spacer("tb_gap", .Fixed(8.0), .Fixed(TRAY_BTN_H))
+            v.spacer("tb_gap", .Fixed(6.0), .Fixed(TRAY_BTN_H))
+            draw_titlebar_update_btn(mut v, s.update_state)
             draw_titlebar_tray_btn(mut v, !(s.tunnel_state is .Disconnected))
         }
 
@@ -748,6 +848,43 @@ pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
             pad: ui.Insets { top: 14.0, right: 16.0, bottom: 14.0, left: 16.0 }
         })
         v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 11.0, style: body_st }) { mut v =>
+            // Optional compact Update Available banner
+            if s.update_state is .Available { info } {
+                if !s.update_banner_dismissed {
+                    let upd_bar_st = v.style(ui.Style {
+                        direction: dir
+                        bg: .Some(col_green_tint())
+                        border: .Some(col_green())
+                        border_w: 1.0
+                        radius: 7.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                    })
+                    v.row("upd_banner", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: upd_bar_st }) { mut v =>
+                        let upd_txt_st = v.style(ui.Style { color: .Some(col_log_ok()), font: font_status() })
+                        v.text("upd_txt", tr_update_available(l, info.version), upd_txt_st)
+                        v.space()
+                        draw_btn(
+                            mut v, "btn_upd_dl", tr_download(l), .Fixed(68.0), 22.0,
+                            col_green(), col_log_ok(), col_green(),
+                            .None, col_titlebar(), font_btn_sm_c(), 4.0,
+                            false, .ClickDownloadUpdate,
+                        )
+                        draw_btn(
+                            mut v, "btn_upd_notes", tr_notes(l), .Fixed(50.0), 22.0,
+                            col_card(), col_card_inner(), col_btn_sec_press(),
+                            .Some(col_border_strong()), col_text(), font_btn_sm_c(), 4.0,
+                            false, .ClickOpenReleaseNotes,
+                        )
+                        draw_btn(
+                            mut v, "btn_upd_dismiss", "×", .Fixed(22.0), 22.0,
+                            col_green_tint(), col_card(), col_card_inner(),
+                            .None, col_muted(), font_btn_sm_c(), 4.0,
+                            false, .DismissUpdateBanner,
+                        )
+                    }
+                }
+            }
+
             // 1. Connection & Security Card
             let card_st = v.style(ui.Style {
                 direction: dir
@@ -1205,6 +1342,31 @@ pub fn app_on(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>, hms:
                     s.append_log(hms, "Invalid HTTP port.")
                 }
             }
+        }
+        .ClickCheckUpdate => {
+            if s.update_state is .Checking {
+                return
+            }
+            s.update_state = .Checking
+            s.pending_actions.push(.CheckUpdates)
+        }
+        .ClickDownloadUpdate => {
+            if s.update_state is .Available { info } {
+                let target = if !info.installer_url.is_empty() {
+                    info.installer_url.clone()
+                } else {
+                    info.page_url.clone()
+                }
+                s.pending_actions.push(.OpenUrl { url: target })
+            }
+        }
+        .ClickOpenReleaseNotes => {
+            if s.update_state is .Available { info } {
+                s.pending_actions.push(.OpenUrl { url: info.page_url.clone() })
+            }
+        }
+        .DismissUpdateBanner => {
+            s.update_banner_dismissed = true
         }
         .ClickMinimizeToTray => {
             queue_hide_to_tray(mut s, hms, "Minimized to system tray.")

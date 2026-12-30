@@ -3,4 +3,4 @@
 namespace core
 
 pub const APP_NAME: str = "Minimal SSH VPN"
-pub const APP_VERSION: str = "1.1.0"
+pub const APP_VERSION: str = "1.2.0"

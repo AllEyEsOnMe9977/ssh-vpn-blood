@@ -19,8 +19,51 @@ pub shareable extern service GuiChromeSys {
     ) -> i32 = "vpn_gui_set_titlebar"
 }
 
-fn configure_titlebar(title: str, height_pt: f32, rects: [f32; 8]) -> bool needs { GuiChromeSys } {
+fn configure_titlebar(title: str, height_pt: f32, rects: [f32; 12]) -> bool needs { GuiChromeSys } {
     GuiChromeSys.set_titlebar(std.bytes.of_str(title), height_pt, BLOOD_WIN_TITLEBAR_NO_F11, rects) == 0i32
+}
+
+@derive(Copy)
+enum UpdateCmd {
+    Check { http_port: Option<u16> }
+    Shutdown
+}
+
+fn run_update_actor(
+    cmd_rx: std.sync.Channel<UpdateCmd>,
+    ev_tx: std.sync.Sink<UpdateEvent>,
+    logger: core.SessionLogger,
+) needs { core.DirectHttpClient, core.ProxyHttpClient, std.sys.Fs, core.LocalClock } {
+    loop {
+        let cmd = cmd_rx.recv() catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match cmd {
+            .Shutdown => break
+            .Check { http_port } => {
+                logger.log("INFO", "UPDATE", "Checking GitHub Releases for v${core.APP_VERSION}+ ...")
+                let res: Result<core.UpdateCheckResult, core.UpdateCheckError> = try {
+                    .Ok(core.check_for_updates_with_proxy(core.APP_VERSION, http_port, 10_000u32)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match res {
+                    .Ok(.UpToDate { latest, .. }) => {
+                        logger.log("INFO", "UPDATE", "Already on the latest version (v$latest).")
+                        let _ = ev_tx.try_send(.UpToDate { latest })
+                    }
+                    .Ok(.UpdateAvailable { info }) => {
+                        logger.log("INFO", "UPDATE", "New release available: v${info.version} (${info.page_url})")
+                        let _ = ev_tx.try_send(.Available { info })
+                    }
+                    .Err(e) => {
+                        logger.log("WARN", "UPDATE", "Update check failed: ${e.message}")
+                        let _ = ev_tx.try_send(.Failed { msg: e.message })
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum TunnelCmd {
@@ -228,6 +271,7 @@ pub fn main() -> u8 {
         core.WinPlatformSys,
         core.WinRegistry.Live,
         core.ProxyHttpClient.Live,
+        core.DirectHttpClient.Live,
         core.LocalClock.Live,
         core.IdnaCodec.Live,
         core.SecretProtector.Live,
@@ -339,6 +383,10 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move tun_cmd_ch)
         let ip_cmd_ch = std.sync.Channel.new<IpCmd>(16u64)
         defer std.sync.Channel.release(move ip_cmd_ch)
+        let upd_cmd_ch = std.sync.Channel.new<UpdateCmd>(8u64)
+        defer std.sync.Channel.release(move upd_cmd_ch)
+        let upd_ev_ch = std.sync.Channel.new<UpdateEvent>(16u64)
+        defer std.sync.Channel.release(move upd_ev_ch)
 
         let wp_w = win_proxy.share()
         defer wp_w.release()
@@ -350,10 +398,14 @@ pub fn main() -> u8 {
         defer std.sync.Sink.release(move ev_tx_t)
         let ev_tx_i = ev_ch.sink()
         defer std.sync.Sink.release(move ev_tx_i)
+        let upd_tx = upd_ev_ch.sink()
+        defer std.sync.Sink.release(move upd_tx)
         let log_t = logger.share()
         defer log_t.release()
         let log_i = logger.share()
         defer log_i.release()
+        let log_u = logger.share()
+        defer log_u.release()
 
         // Initialize native Windows system tray icon (skip during automated smoke tests).
         if !smoke {
@@ -383,12 +435,17 @@ pub fn main() -> u8 {
             let ip_actor = fork {
                 run_ip_actor(ip_cmd_ch, ev_tx_i, log_i)
             }
+            let upd_actor = fork {
+                run_update_actor(upd_cmd_ch, upd_tx, log_u)
+            }
             defer {
                 core.signal_tunnel_stop(shared, stop_ch)
                 let _ = tun_cmd_ch.try_send(.Shutdown)
                 let _ = ip_cmd_ch.try_send(.Shutdown)
+                let _ = upd_cmd_ch.try_send(.Shutdown)
                 let _ = std.tasks.Task.join_ok(move tunnel_actor)
                 let _ = std.tasks.Task.join_ok(move ip_actor)
+                let _ = std.tasks.Task.join_ok(move upd_actor)
             }
 
             loop {
@@ -503,6 +560,17 @@ pub fn main() -> u8 {
                     runner.invalidate_all()
                 }
 
+                // Drain background update check results into UI state.
+                let upd_batch: Vec<UpdateEvent> = []
+                let upd_drained = upd_ev_ch.drain(mut upd_batch)
+                if upd_drained > 0u64 {
+                    let hms_u = core.format_local_hms()
+                    for uev in upd_batch {
+                        apply_update_event(mut s, uev, hms_u, now_ns)
+                    }
+                    runner.invalidate_all()
+                }
+
                 // Execute pure actions emitted by `app_on` / `apply_ui_event`.
                 let actions = s.drain_actions()
                 let quitting = false
@@ -549,6 +617,21 @@ pub fn main() -> u8 {
                         .TestIp { http_port } => {
                             let _ = ip_cmd_ch.try_send(.Check { http_port })
                         }
+                        .CheckUpdates => {
+                            s.show_toast("Checking updates...", now_ns)
+                            s.append_log(core.format_local_hms(), "Checking for updates...")
+                            let hp: Option<u16> = if s.tunnel_state is .Connected { s.active_http } else { .None }
+                            let _ = upd_cmd_ch.try_send(.Check { http_port: hp })
+                            runner.invalidate_all()
+                        }
+                        .OpenUrl { url } => {
+                            if core.is_trusted_release_url(url) && core.open_https_url(url) {
+                                logger.log("INFO", "UPDATE", "Opened release URL: $url")
+                            } else {
+                                logger.log("WARN", "UPDATE", "Refused or failed to open URL: $url")
+                                s.append_log(core.format_local_hms(), "Warning: could not open release URL.")
+                            }
+                        }
                         .OpenLogs => {
                             let dir = logger.dir_path()
                             let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
@@ -594,6 +677,7 @@ pub fn main() -> u8 {
                             core.signal_tunnel_stop(shared, stop_ch)
                             let _ = tun_cmd_ch.try_send(.Shutdown)
                             let _ = ip_cmd_ch.try_send(.Shutdown)
+                            let _ = upd_cmd_ch.try_send(.Shutdown)
                             runner.request_quit()
                         }
                     }

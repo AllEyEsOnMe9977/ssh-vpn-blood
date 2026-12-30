@@ -91,12 +91,56 @@ test "language toggle, live traffic rates, and per-config usage tracking" {
     // Render connected English state with quota progress bar headlessly
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
 
-    // Titlebar rects stay strictly to the left of Windows native Minimize button (x=326)
+    // Titlebar rects: Language pill, Update button, Minimize-to-Tray (smaller hyphen) flush against native Minimize
     let rects = titlebar_client_rects()
-    let tray_x = rects[4u64]
-    let tray_w = rects[6u64]
+    let lang_x = rects[0u64]
+    let lang_w = rects[2u64]
+    let upd_x = rects[4u64]
+    let upd_w = rects[6u64]
+    let tray_x = rects[8u64]
+    let tray_w = rects[10u64]
     assert tray_x + tray_w == WINDOW_W - CAPTION_RESERVE_W
-    assert rects[0u64] + rects[2u64] < tray_x
+    assert upd_x + upd_w == tray_x
+    assert lang_x + lang_w < upd_x
+
+    // Update check flow: ClickCheckUpdate -> CheckUpdates, ignore duplicate while Checking
+    let _ = s.drain_actions()
+    app_on(mut s, .ClickCheckUpdate, mut c, "12:00:03")
+    assert s.update_state is .Checking
+    assert s.drain_actions()[0u64] == .CheckUpdates
+    app_on(mut s, .ClickCheckUpdate, mut c, "12:00:03")
+    assert s.drain_actions().is_empty()
+
+    // UpToDate event
+    apply_update_event(mut s, .UpToDate { latest: "1.1.0" }, "12:00:04", 3_000_000_000u64)
+    assert s.update_state == .UpToDate { latest: "1.1.0" }
+    assert s.toast_text.contains("Up to date")
+
+    // Available event + Download + Notes + Dismiss + headless render in EN and FA
+    let rel = core.ReleaseInfo {
+        version: "1.2.0"
+        tag: "v1.2.0"
+        page_url: "https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/tag/v1.2.0"
+        installer_url: "https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/download/v1.2.0/Minimal-SSH-VPN-Setup-v1.2.0-x64.exe"
+    }
+    apply_update_event(mut s, .Available { info: rel }, "12:00:05", 4_000_000_000u64)
+    assert !s.update_banner_dismissed
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+    s.lang = .Fa
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+    s.lang = .En
+
+    app_on(mut s, .ClickDownloadUpdate, mut c, "12:00:06")
+    assert s.drain_actions()[0u64] == .OpenUrl { url: "https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/download/v1.2.0/Minimal-SSH-VPN-Setup-v1.2.0-x64.exe" }
+    app_on(mut s, .ClickOpenReleaseNotes, mut c, "12:00:06")
+    assert s.drain_actions()[0u64] == .OpenUrl { url: "https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/tag/v1.2.0" }
+    app_on(mut s, .DismissUpdateBanner, mut c, "12:00:06")
+    assert s.update_banner_dismissed
+
+    // Failed event
+    apply_update_event(mut s, .Failed { msg: "timeout" }, "12:00:07", 5_000_000_000u64)
+    assert s.update_state == .Failed { msg: "timeout" }
+    assert s.toast_text == "Update check failed"
 }
 
 test "format_uptime and tick_ui_timers track session duration and toast expiry" {

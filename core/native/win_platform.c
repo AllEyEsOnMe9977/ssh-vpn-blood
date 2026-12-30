@@ -15,8 +15,8 @@
 #endif
 
 #include <windows.h>
-#include <wininet.h>
 #include <winhttp.h>
+_Static_assert(INTERNET_SCHEME_HTTPS == 2, "winhttp.h INTERNET_SCHEME_HTTPS must be 2 (never include wininet.h here)");
 #include <winnls.h>
 #include <shellapi.h>
 #include <dpapi.h>
@@ -304,12 +304,6 @@ int32_t vpn_reg_delete_value(
     return rc == ERROR_SUCCESS ? 0 : neg_err(rc);
 }
 
-int32_t vpn_notify_proxy_change(void) {
-    BOOL a = InternetSetOptionW(NULL, INTERNET_OPTION_SETTINGS_CHANGED, NULL, 0u);
-    BOOL b = InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0u);
-    return (a && b) ? 0 : -1;
-}
-
 int32_t vpn_winhttp_get_via_proxy(
     const uint8_t *proxy_hp, uint64_t proxy_hp_len,
     const uint8_t *url, uint64_t url_len,
@@ -501,11 +495,195 @@ void vpn_local_datetime(
     if (out_s) *out_s = (uint32_t)st.wSecond;
 }
 
+int32_t vpn_winhttp_get_direct(
+    const uint8_t *url, uint64_t url_len,
+    const uint8_t *user_agent, uint64_t user_agent_len,
+    uint32_t timeout_ms,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len,
+    uint32_t *out_status
+) {
+    if (!out_buf || !out_len || !out_status || out_cap == 0u) return -1;
+    *out_len = 0u;
+    *out_status = 0u;
+
+    wchar_t *wurl = utf8_to_wide_alloc(url, url_len);
+    wchar_t *wua = utf8_to_wide_alloc(user_agent, user_agent_len);
+    if (!wurl || !wua) {
+        free(wurl);
+        free(wua);
+        return -ERROR_OUTOFMEMORY;
+    }
+
+    wchar_t host_buf[512] = {0};
+    wchar_t path_buf[2048] = {0};
+    wchar_t extra_buf[1024] = {0};
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host_buf;
+    uc.dwHostNameLength = (DWORD)(sizeof(host_buf) / sizeof(wchar_t));
+    uc.lpszUrlPath = path_buf;
+    uc.dwUrlPathLength = (DWORD)(sizeof(path_buf) / sizeof(wchar_t));
+    uc.lpszExtraInfo = extra_buf;
+    uc.dwExtraInfoLength = (DWORD)(sizeof(extra_buf) / sizeof(wchar_t));
+
+    if (!WinHttpCrackUrl(wurl, 0u, 0u, &uc)) {
+        DWORD err = GetLastError();
+        free(wurl);
+        free(wua);
+        return neg_err((LONG)err);
+    }
+
+    if (uc.dwHostNameLength < (sizeof(host_buf) / sizeof(wchar_t))) {
+        host_buf[uc.dwHostNameLength] = L'\0';
+    }
+    INTERNET_PORT port = uc.nPort;
+    if (port == 0u) {
+        port = (uc.nScheme == INTERNET_SCHEME_HTTPS)
+            ? INTERNET_DEFAULT_HTTPS_PORT
+            : INTERNET_DEFAULT_HTTP_PORT;
+    }
+
+    size_t full_path_cap = wcslen(path_buf) + wcslen(extra_buf) + 4u;
+    wchar_t *wfull_path = (wchar_t *)calloc(full_path_cap, sizeof(wchar_t));
+    if (!wfull_path) {
+        free(wurl);
+        free(wua);
+        return -ERROR_OUTOFMEMORY;
+    }
+    if (path_buf[0] == L'\0') {
+        wcscpy_s(wfull_path, full_path_cap, L"/");
+    } else {
+        wcscpy_s(wfull_path, full_path_cap, path_buf);
+    }
+    if (extra_buf[0] != L'\0') {
+        wcscat_s(wfull_path, full_path_cap, extra_buf);
+    }
+
+    HINTERNET hSession = NULL;
+    HINTERNET hConnect = NULL;
+    HINTERNET hRequest = NULL;
+    int32_t rc = 0;
+
+    #ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    hSession = WinHttpOpen(wua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0u);
+    #endif
+    if (!hSession) {
+        hSession = WinHttpOpen(wua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0u);
+    }
+    if (!hSession) {
+        rc = neg_err((LONG)GetLastError());
+        goto cleanup;
+    }
+
+    #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    DWORD tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_flags, sizeof(tls_flags))) {
+        tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_flags, sizeof(tls_flags));
+    }
+    #else
+    DWORD tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_flags, sizeof(tls_flags));
+    #endif
+
+    int tmo = timeout_ms == 0u ? 10000 : (int)timeout_ms;
+    WinHttpSetTimeouts(hSession, tmo, tmo, tmo, tmo);
+
+    hConnect = WinHttpConnect(hSession, host_buf, port, 0u);
+    if (!hConnect) {
+        rc = neg_err((LONG)GetLastError());
+        goto cleanup;
+    }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0u;
+    hRequest = WinHttpOpenRequest(hConnect, L"GET", wfull_path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest) {
+        rc = neg_err((LONG)GetLastError());
+        goto cleanup;
+    }
+
+    DWORD disable_ka = WINHTTP_DISABLE_KEEP_ALIVE;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disable_ka, sizeof(disable_ka));
+
+    const wchar_t *accept_hdr = L"Accept: application/vnd.github+json\r\n";
+    WinHttpAddRequestHeaders(hRequest, accept_hdr, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0u, WINHTTP_NO_REQUEST_DATA, 0u, 0u, 0u)) {
+        rc = neg_err((LONG)GetLastError());
+        goto cleanup;
+    }
+    if (!WinHttpReceiveResponse(hRequest, NULL)) {
+        rc = neg_err((LONG)GetLastError());
+        goto cleanup;
+    }
+
+    DWORD status = 0u;
+    DWORD status_size = sizeof(status);
+    if (WinHttpQueryHeaders(
+            hRequest,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status,
+            &status_size,
+            WINHTTP_NO_HEADER_INDEX)) {
+        *out_status = (uint32_t)status;
+    }
+
+    uint64_t total = 0u;
+    for (;;) {
+        DWORD avail = 0u;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+            rc = neg_err((LONG)GetLastError());
+            goto cleanup;
+        }
+        if (avail == 0u) break;
+        if (total >= out_cap) break;
+        DWORD to_read = avail;
+        if ((uint64_t)to_read > out_cap - total) {
+            to_read = (DWORD)(out_cap - total);
+        }
+        DWORD read_n = 0u;
+        if (!WinHttpReadData(hRequest, out_buf + total, to_read, &read_n)) {
+            rc = neg_err((LONG)GetLastError());
+            goto cleanup;
+        }
+        if (read_n == 0u) break;
+        total += (uint64_t)read_n;
+    }
+    *out_len = total;
+    rc = 0;
+
+cleanup:
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    if (hSession) WinHttpCloseHandle(hSession);
+    free(wfull_path);
+    free(wurl);
+    free(wua);
+    return rc;
+}
+
 int32_t vpn_open_folder(const uint8_t *path_utf8, uint64_t path_len) {
     wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len);
     if (!wpath) return -ERROR_OUTOFMEMORY;
     HINSTANCE res = ShellExecuteW(NULL, L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
     free(wpath);
+    return ((INT_PTR)res > 32) ? 0 : -1;
+}
+
+int32_t vpn_open_url(const uint8_t *url_utf8, uint64_t url_len) {
+    if (!url_utf8 || url_len < 9u || url_len > 2048u) {
+        return -ERROR_INVALID_PARAMETER;
+    }
+    if (memcmp(url_utf8, "https://", 8u) != 0) {
+        return -ERROR_INVALID_PARAMETER;
+    }
+    wchar_t *wurl = utf8_to_wide_alloc(url_utf8, url_len);
+    if (!wurl) return -ERROR_OUTOFMEMORY;
+    HINSTANCE res = ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+    free(wurl);
     return ((INT_PTR)res > 32) ? 0 : -1;
 }
 
@@ -872,6 +1050,7 @@ static wchar_t g_tray_tip[128] = {0};
 static uint32_t g_tray_actions[TRAY_QUEUE_CAP] = {0};
 static uint32_t g_tray_head = 0u;
 static uint32_t g_tray_tail = 0u;
+static ULONGLONG g_tray_last_click_restore_ms = 0u;
 
 static void ensure_custom_msgs(void) {
     if (g_msg_restore == 0u) {
@@ -883,6 +1062,12 @@ static void ensure_custom_msgs(void) {
 }
 
 static void tray_push_action(uint32_t act) {
+    if (act == TRAY_ACT_RESTORE && g_tray_head != g_tray_tail) {
+        uint32_t prev = (g_tray_tail + TRAY_QUEUE_CAP - 1u) % TRAY_QUEUE_CAP;
+        if (g_tray_actions[prev] == TRAY_ACT_RESTORE) {
+            return;
+        }
+    }
     uint32_t next = (g_tray_tail + 1u) % TRAY_QUEUE_CAP;
     if (next == g_tray_head) {
         // Drop oldest if queue is full.
@@ -985,7 +1170,11 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     if (msg == TRAY_CALLBACK_MSG) {
         UINT ev = (UINT)LOWORD(lparam);
         if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
-            tray_push_action(TRAY_ACT_RESTORE);
+            ULONGLONG now = GetTickCount64();
+            if (g_tray_last_click_restore_ms == 0u || (now - g_tray_last_click_restore_ms) >= 350u) {
+                g_tray_last_click_restore_ms = now;
+                tray_push_action(TRAY_ACT_RESTORE);
+            }
             return 0;
         }
         if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
@@ -1102,6 +1291,7 @@ int32_t vpn_tray_init(const uint8_t *tooltip_utf8, uint64_t tooltip_len) {
     g_tray_head = 0u;
     g_tray_tail = 0u;
     g_tray_state = 0u;
+    g_tray_last_click_restore_ms = 0u;
 
     NOTIFYICONDATAW nid;
     memset(&nid, 0, sizeof(nid));
@@ -1208,4 +1398,5 @@ void vpn_tray_destroy(void) {
     g_tray_head = 0u;
     g_tray_tail = 0u;
     g_tray_state = 0u;
+    g_tray_last_click_restore_ms = 0u;
 }

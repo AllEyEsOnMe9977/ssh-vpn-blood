@@ -116,11 +116,32 @@ pub fn tr_toast(l: Lang, raw_toast: str) -> str {
                 shape_persian_visual("آدرس پروکسی کپی شد!")
             } else if raw_toast.contains("logs") {
                 shape_persian_visual("گزارش‌ها کپی شدند!")
+            } else if raw_toast.contains("Up to date") {
+                shape_persian_visual("نسخه برنامه به‌روز است!")
+            } else if raw_toast.contains("Checking updates") {
+                shape_persian_visual("در حال بررسی بروزرسانی...")
+            } else if raw_toast.contains("Update check failed") {
+                shape_persian_visual("خطا در بررسی بروزرسانی")
             } else {
                 shape_persian_visual("کپی شد!")
             }
         }
     }
+}
+
+pub fn tr_update_available(l: Lang, version: str) -> str {
+    match l {
+        .En => "Update v$version available"
+        .Fa => shape_persian_visual("نسخه جدید v$version موجود است")
+    }
+}
+
+pub fn tr_download(l: Lang) -> str {
+    tr(l, "Download", "دانلود")
+}
+
+pub fn tr_notes(l: Lang) -> str {
+    tr(l, "Notes", "جزئیات")
 }
 
 pub fn tr_tray_tooltip_logical(l: Lang, state: core.TunnelState, ip_status: IpDisplay) -> str {

@@ -64,8 +64,22 @@ void vpn_local_datetime(
     uint32_t *out_h, uint32_t *out_mi, uint32_t *out_s
 );
 
+// Perform a direct HTTP/HTTPS GET (using system automatic proxy) via Windows WinHTTP (OS Schannel TLS).
+// Returns 0 on success, negative error code on failure.
+int32_t vpn_winhttp_get_direct(
+    const uint8_t *url, uint64_t url_len,
+    const uint8_t *user_agent, uint64_t user_agent_len,
+    uint32_t timeout_ms,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len,
+    uint32_t *out_status
+);
+
 // Open a folder in Windows Explorer via ShellExecuteW. Returns 0 on success, -1 on failure.
 int32_t vpn_open_folder(const uint8_t *path_utf8, uint64_t path_len);
+
+// Open an HTTPS URL in the default browser via ShellExecuteW (rejects non-https:// URLs).
+int32_t vpn_open_url(const uint8_t *url_utf8, uint64_t url_len);
 
 // Convert a UTF-8 hostname to ASCII Punycode via Windows normaliz.dll (IdnToAscii).
 int32_t vpn_idn_to_ascii(

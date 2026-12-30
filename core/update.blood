@@ -1,0 +1,205 @@
+/// GitHub Releases update checker for Minimal SSH VPN.
+/// Strictly validates release URLs against the official repository prefix and never auto-executes downloads.
+namespace core
+
+pub const GITHUB_REPO: str = "AllEyEsOnMe9977/ssh-vpn-blood"
+pub const GITHUB_LATEST_API_URL: str = "https://api.github.com/repos/AllEyEsOnMe9977/ssh-vpn-blood/releases/latest"
+pub const GITHUB_RELEASES_PREFIX: str = "https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases/"
+
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub version: str
+    pub tag: str
+    pub page_url: str
+    pub installer_url: str
+}
+
+@derive(Eq, Show)
+pub enum UpdateCheckResult {
+    UpToDate { current: str, latest: str }
+    UpdateAvailable { info: ReleaseInfo }
+}
+
+@derive(Eq, Show)
+pub struct UpdateCheckError {
+    pub message: str
+}
+
+priv fn parse_u64_strict_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed {} => .None
+        std.Overflow {} => .None
+    }
+}
+
+/// Parse a SemVer string like `"1.2.3"`, `"v1.2.3"`, or `"v1.2.3-beta"` into `(major, minor, patch)`.
+pub fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let clean = if s.starts_with("v") || s.starts_with("V") {
+        s[1u64..s.len()].trim()
+    } else {
+        s
+    }
+    let parts = clean.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let maj = parse_u64_strict_opt(parts[0u64])?
+    let min = parse_u64_strict_opt(parts[1u64])?
+    let p_raw = parts[2u64]
+    let p_end = p_raw.len()
+    for i in 0u64..p_raw.len() {
+        let b = p_raw.byte(i)
+        if b == '-' || b == '+' {
+            p_end = i
+            break
+        }
+    }
+    let pat = parse_u64_strict_opt(p_raw[0..p_end])?
+    .Some((maj, min, pat))
+}
+
+/// Returns `true` strictly when `latest` is a higher SemVer tuple than `current`.
+pub fn is_newer_version(latest: str, current: str) -> bool {
+    let .Some((lm, ln, lp)) = parse_semver(latest) else { return false }
+    let .Some((cm, cn, cp)) = parse_semver(current) else { return false }
+    if lm != cm { return lm > cm }
+    if ln != cn { return ln > cn }
+    lp > cp
+}
+
+/// Accepts only HTTPS release URLs under the official repository with no whitespace or control characters.
+pub fn is_trusted_release_url(url: str) -> bool {
+    if !url.starts_with(GITHUB_RELEASES_PREFIX) {
+        return false
+    }
+    for i in 0u64..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse the GitHub Releases `/releases/latest` JSON payload into a validated `ReleaseInfo`.
+pub fn parse_github_release_json(body: str) -> ReleaseInfo fails { UpdateCheckError } {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes)
+    let tag_opt = try { cur.opt_str("tag_name")? } catch {
+        std.json.Bad { .. } => fail UpdateCheckError { message: "Invalid JSON from GitHub API." }
+    }
+    let .Some(raw_tag) = tag_opt else {
+        fail UpdateCheckError { message: "Release response missing tag_name." }
+    }
+    let tag = raw_tag.trim()
+    let .Some((maj, min, pat)) = parse_semver(tag) else {
+        fail UpdateCheckError { message: "Release tag '$tag' is not valid SemVer." }
+    }
+    let version = "$maj.$min.$pat"
+
+    let html_opt = try { cur.opt_str("html_url")? } catch { std.json.Bad { .. } => .None }
+    let page_url = match html_opt {
+        .Some(u) => {
+            let trimmed = u.trim()
+            if is_trusted_release_url(trimmed) { trimmed } else { "${GITHUB_RELEASES_PREFIX}tag/$tag" }
+        }
+        .None => "${GITHUB_RELEASES_PREFIX}tag/$tag"
+    }
+
+    let installer_url = ""
+    let arr_opt = try { cur.opt_field("assets")? } catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        let iter = arr
+        loop {
+            let el_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = el_opt else { break }
+            let name_opt = try { el.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+            let dl_opt = try { el.opt_str("browser_download_url")? } catch { std.json.Bad { .. } => .None }
+            if name_opt is .Some(name) && dl_opt is .Some(dl) {
+                let n = name.trim()
+                let u = dl.trim()
+                if n.ends_with(".exe") && n.contains("Setup") && is_trusted_release_url(u) {
+                    installer_url = u
+                    break
+                }
+            }
+        }
+    }
+
+    ReleaseInfo { version, tag, page_url, installer_url }
+}
+
+/// Check GitHub Releases for a newer version of Minimal SSH VPN.
+pub fn check_for_updates(
+    current_version: str = APP_VERSION,
+    timeout_ms: u32 = 10_000u32,
+) -> UpdateCheckResult needs { DirectHttpClient } fails { UpdateCheckError } {
+    let (status, body) = DirectHttpClient.get(
+        GITHUB_LATEST_API_URL,
+        "MinimalSSHVPN/$current_version",
+        timeout_ms,
+    ) catch {
+        WinError { message, .. } => fail UpdateCheckError { message }
+    }
+    if status != 200u32 {
+        fail UpdateCheckError { message: "GitHub API returned HTTP $status." }
+    }
+    let info = parse_github_release_json(body)?
+    if is_newer_version(info.version, current_version) {
+        .UpdateAvailable { info }
+    } else {
+        .UpToDate { current: current_version.clone(), latest: info.version }
+    }
+}
+
+/// Check GitHub Releases for a newer version, routing through the active local HTTP proxy
+/// when connected and falling back to a direct request if the proxy check fails.
+pub fn check_for_updates_with_proxy(
+    current_version: str = APP_VERSION,
+    http_port: Option<u16> = .None,
+    timeout_ms: u32 = 10_000u32,
+) -> UpdateCheckResult needs { DirectHttpClient, ProxyHttpClient } fails { UpdateCheckError } {
+    if http_port is .Some(port) {
+        let proxy_res: Option<UpdateCheckResult> = try {
+            let (status, body) = ProxyHttpClient.get_via_proxy(
+                port,
+                GITHUB_LATEST_API_URL,
+                "MinimalSSHVPN/$current_version",
+                timeout_ms,
+            )?
+            if status != 200u32 {
+                .None
+            } else {
+                let info = parse_github_release_json(body)?
+                if is_newer_version(info.version, current_version) {
+                    .Some(.UpdateAvailable { info })
+                } else {
+                    .Some(.UpToDate { current: current_version.clone(), latest: info.version })
+                }
+            }
+        } catch {
+            WinError { .. } => .None
+            UpdateCheckError { .. } => .None
+        }
+        if proxy_res is .Some(ok) {
+            return ok
+        }
+    }
+    check_for_updates(current_version, timeout_ms)?
+}

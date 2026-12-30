@@ -2,14 +2,14 @@
 /// SSH tunnel supervisor, banner parser, and IP checker.
 Package {
     name: "core"
-    version: "1.1.0"
+    version: "1.2.0"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     ffi: .Some { value: Ffi {
         symbols: ["vpn_*"]
         common: Link { include_dirs: ["native"] }
         windows: Link {
-            c_sources: ["native/win_platform.c"]
+            c_sources: ["native/win_platform.c", "native/win_inet.c"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["advapi32", "crypt32", "wininet", "winhttp", "normaliz", "kernel32", "user32", "shell32"]
