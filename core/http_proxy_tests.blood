@@ -1,0 +1,459 @@
+/// End-to-end loopback integration tests for `core.run_proxy_reactor`.
+/// Uses ephemeral loopback ports (`0`) — zero external network access, zero live VPN, zero Registry writes.
+namespace core
+
+priv fn test_idna_passthrough_layer() {}
+
+priv fn net_read_until_hdr_end(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        if find_header_end(buf.view_of()) is .Some(end_idx) {
+            return end_idx
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 {
+            return 0u64
+        }
+    }
+}
+
+priv fn net_read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while buf.len() < need {
+        let rem = need - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, rem)?
+        if n == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn net_read_all(fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+}
+
+/// Echo/origin HTTP server: accepts up to `max_conns` requests and replies with the received request line + headers.
+priv fn run_mock_origin(
+    listener: std.os.Fd,
+    max_conns: u64,
+) needs { std.sys.Net } {
+    for _i in 0u64..max_conns {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let req_buf = std.bytes.Bytes.new()
+        let end_opt = try {
+            net_read_until_hdr_end(conn, mut req_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if end_opt > 0u64 {
+            let body = std.text.from_utf8_lossy(req_buf.view_of()[0..end_opt])
+            let resp = std.bytes.Bytes.new()
+            let blen = body.len()
+            resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: $blen\r\n\r\n")
+            resp.push_str(body)
+            let _ = try { std.sys.Net.send(conn, resp.view_of())? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// Mock SOCKS5 server: accepts `max_conns` connections, replies `\x05\x00`, rejects `refused.example` with `rep=5`,
+/// otherwise connects to `127.0.0.1:origin_port` and relays bytes bidirectionally.
+priv fn run_mock_socks5(
+    listener: std.os.Fd,
+    origin_port: u16,
+    max_conns: u64,
+    hit_count: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net } {
+    for _i in 0u64..max_conns {
+        let client = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let _prev = hit_count.with({ a => a.fetch_add(1u64, .AcqRel) })
+
+        let greet = std.bytes.Bytes.new()
+        let ok_g = try { net_read_exact(client, mut greet, 3u64)? } catch { std.sys.IoError { .. } => false }
+        if !ok_g || greet.view_of()[0u64] != 5u8 {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let auth_ok: [u8; 2] = [5u8, 0u8]
+        let _ = try { std.sys.Net.send(client, auth_ok)? } catch { std.sys.IoError { .. } => () }
+
+        let hdr = std.bytes.Bytes.new()
+        let ok_h = try { net_read_exact(client, mut hdr, 4u64)? } catch { std.sys.IoError { .. } => false }
+        if !ok_h {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let atyp = hdr.view_of()[3u64]
+        let target_host = ""
+        if atyp == 1u8 {
+            let tail = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut tail, 6u64)? } catch { std.sys.IoError { .. } => false }
+            target_host = "ipv4"
+        } else if atyp == 3u8 {
+            let len_b = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut len_b, 1u64)? } catch { std.sys.IoError { .. } => false }
+            let nlen = len_b.view_of()[0u64].to_u64()
+            let rest = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut rest, nlen + 2u64)? } catch { std.sys.IoError { .. } => false }
+            target_host = std.text.from_utf8_lossy(rest.view_of()[0..nlen])
+        } else if atyp == 4u8 {
+            let tail = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut tail, 18u64)? } catch { std.sys.IoError { .. } => false }
+            target_host = "ipv6"
+        }
+
+        if target_host == "refused.example.com" {
+            let rej: [u8; 10] = [5u8, 5u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            let _ = try { std.sys.Net.send(client, rej)? } catch { std.sys.IoError { .. } => () }
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+
+        let origin = try {
+            std.sys.Net.connect(std.sys.SocketAddr.localhost(origin_port), .None)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let fail_r: [u8; 10] = [5u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                let _ = try { std.sys.Net.send(client, fail_r)? } catch { std.sys.IoError { .. } => () }
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
+        }
+        let ok_r: [u8; 10] = [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8]
+        let _ = try { std.sys.Net.send(client, ok_r)? } catch { std.sys.IoError { .. } => () }
+
+        // Forward single HTTP request -> origin -> single HTTP response -> client.
+        let req_buf = std.bytes.Bytes.new()
+        let end_opt = try { net_read_until_hdr_end(client, mut req_buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if end_opt > 0u64 {
+            let _ = try { std.sys.Net.send(origin, req_buf.view_of()[0..end_opt])? } catch { std.sys.IoError { .. } => () }
+            let resp = std.bytes.Bytes.new()
+            let _ = try { net_read_all(origin, mut resp)? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Net.send(client, resp.view_of())? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Net.close_quiet(move origin)
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+priv fn proxy_send_and_read_all(proxy_port: u16, req_text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req_bytes = std.bytes.of_str(req_text)
+    std.sys.Net.send(fd, req_bytes)?
+    let resp = std.bytes.Bytes.new()
+    net_read_all(fd, mut resp)?
+    std.text.from_utf8_lossy(resp.view_of())
+}
+
+test "http proxy reactor handles plain HTTP, CONNECT, loopback bypass, probe blocking, and SOCKS5 errors" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, IdnaPassthrough } {
+        let listen_opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16i32 }
+        let origin_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts)?
+        defer std.sys.Net.close_quiet(move origin_l)
+        let origin_port = std.sys.Net.local_port(origin_l)?
+        let socks_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts)?
+        defer std.sys.Net.close_quiet(move socks_l)
+        let socks_port = std.sys.Net.local_port(socks_l)?
+        let http_port = pick_free_port(18910u16, .Some(socks_port))?
+
+        let socks_hits = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move socks_hits)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        let waker_slot = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+        defer std.sync.Shared.release_mutex_with(move waker_slot) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let ready_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+
+        let sh_s = socks_hits.share()
+        defer std.sync.Shared.release_atomic(move sh_s)
+        let ps_w = stop_flag.share()
+        defer std.sync.Shared.release_atomic(move ps_w)
+        let ws_w = waker_slot.share()
+        defer std.sync.Shared.release_mutex_with(move ws_w) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let rt_w = ready_ch.sink()
+        defer std.sync.Sink.release(move rt_w)
+
+        scope {
+            let origin_task = fork { run_mock_origin(origin_l, 3u64) }
+            let socks_task = fork { run_mock_socks5(socks_l, origin_port, 3u64, sh_s) }
+            let proxy_task = fork { run_proxy_reactor(http_port, socks_port, ps_w, rt_w, ws_w) }
+            defer {
+                signal_proxy_stop(stop_flag, waker_slot)
+                // Unblock mock accept loops by opening/closing dummy connections if they haven't finished.
+                let _ = is_port_open(socks_port, 50u64)
+                let _ = is_port_open(origin_port, 50u64)
+                let _ = std.tasks.Task.join_ok(move proxy_task)
+                let _ = std.tasks.Task.join_ok(move socks_task)
+                let _ = std.tasks.Task.join_ok(move origin_task)
+            }
+
+            let started = ready_ch.recv_timeout(5_000_000_000u64)
+            assert started is .Ok(.Ok(()))
+
+            // 1. Plain HTTP absolute-form via mock SOCKS5 (must strip Proxy-* headers and force Connection: close)
+            let r1 = proxy_send_and_read_all(
+                http_port,
+                "GET http://example.com/hello HTTP/1.1\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic abc\r\nUser-Agent: BloodTest\r\n\r\n",
+            )?
+            assert r1.starts_with("HTTP/1.1 200 OK")
+            assert r1.contains("GET /hello HTTP/1.1")
+            assert r1.contains("Connection: close")
+            assert !r1.contains("Proxy-Connection")
+            assert !r1.contains("Proxy-Authorization")
+            assert socks_hits.with({ a => a.load(.Acquire) }) == 1u64
+
+            // 2. CONNECT tunnel via mock SOCKS5
+            {
+                let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(http_port), .None)?
+                defer std.sys.Net.close_quiet(move cfd)
+                let c_req = std.bytes.of_str("CONNECT tunnel.example.com:443 HTTP/1.1\r\nHost: tunnel.example.com:443\r\n\r\n")
+                std.sys.Net.send(cfd, c_req)?
+                let c_hdr = std.bytes.Bytes.new()
+                let c_end = net_read_until_hdr_end(cfd, mut c_hdr)?
+                assert c_end > 0u64
+                let c_head_s = std.text.from_utf8_lossy(c_hdr.view_of()[0..c_end])
+                assert c_head_s.starts_with("HTTP/1.1 200 Connection Established")
+                let inner_req = std.bytes.of_str("GET /tunneled HTTP/1.1\r\nHost: tunnel.example.com\r\n\r\n")
+                std.sys.Net.send(cfd, inner_req)?
+                let c_body = std.bytes.Bytes.new()
+                if c_end < c_hdr.len() {
+                    c_body.push_bytes(c_hdr.view_of()[c_end..c_hdr.len()])
+                }
+                net_read_all(cfd, mut c_body)?
+                let c_body_s = std.text.from_utf8_lossy(c_body.view_of())
+                assert c_body_s.contains("HTTP/1.1 200 OK")
+                assert c_body_s.contains("GET /tunneled HTTP/1.1")
+                assert socks_hits.with({ a => a.load(.Acquire) }) == 2u64
+            }
+
+            // 3. SOCKS5 rep=5 rejection -> 502 Bad Gateway mentioning connection refused
+            let r_rej = proxy_send_and_read_all(
+                http_port,
+                "CONNECT refused.example.com:443 HTTP/1.1\r\nHost: refused.example.com:443\r\n\r\n",
+            )?
+            assert r_rej.starts_with("HTTP/1.1 502 Bad Gateway")
+            assert r_rej.contains("connection refused")
+            assert socks_hits.with({ a => a.load(.Acquire) }) == 3u64
+
+            // 4. Loopback bypass must NOT increment socks_hits!
+            let r_lb = proxy_send_and_read_all(
+                http_port,
+                "GET http://127.0.0.1:$origin_port/direct HTTP/1.1\r\nHost: 127.0.0.1:$origin_port\r\n\r\n",
+            )?
+            assert r_lb.starts_with("HTTP/1.1 200 OK")
+            assert r_lb.contains("GET /direct HTTP/1.1")
+            assert socks_hits.with({ a => a.load(.Acquire) }) == 3u64
+
+            // 5. Non-routable probes blocked immediately with 502 without touching SOCKS5
+            let r_wpad = proxy_send_and_read_all(
+                http_port,
+                "CONNECT wpad:80 HTTP/1.1\r\nHost: wpad:80\r\n\r\n",
+            )?
+            assert r_wpad.starts_with("HTTP/1.1 502 Bad Gateway")
+            let r_local = proxy_send_and_read_all(
+                http_port,
+                "GET http://printer.local/ HTTP/1.1\r\nHost: printer.local\r\n\r\n",
+            )?
+            assert r_local.starts_with("HTTP/1.1 502 Bad Gateway")
+            assert socks_hits.with({ a => a.load(.Acquire) }) == 3u64
+        }
+    }
+}
+
+priv fn run_mock_json_origin(listener: std.os.Fd) needs { std.sys.Net } {
+    let conn = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let req_buf = std.bytes.Bytes.new()
+    let end_opt = try {
+        net_read_until_hdr_end(conn, mut req_buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    if end_opt > 0u64 {
+        let payload = r#"{"status":"success","country":"Testland","query":"198.51.100.42"}"#
+        let resp = std.bytes.Bytes.new()
+        let blen = payload.len()
+        resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: $blen\r\n\r\n")
+        resp.push_str(payload)
+        let _ = try { std.sys.Net.send(conn, resp.view_of())? } catch { std.sys.IoError { .. } => () }
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn run_mock_socks5_winhttp(
+    listener: std.os.Fd,
+    origin_port: u16,
+    hit_count: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net } {
+    for _i in 0u64..2u64 {
+        let client = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let _prev = hit_count.with({ a => a.fetch_add(1u64, .AcqRel) })
+
+        let greet = std.bytes.Bytes.new()
+        let ok_g = try { net_read_exact(client, mut greet, 3u64)? } catch { std.sys.IoError { .. } => false }
+        if !ok_g || greet.view_of()[0u64] != 5u8 {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let auth_ok: [u8; 2] = [5u8, 0u8]
+        let _ = try { std.sys.Net.send(client, auth_ok)? } catch { std.sys.IoError { .. } => () }
+
+        let hdr = std.bytes.Bytes.new()
+        let ok_h = try { net_read_exact(client, mut hdr, 4u64)? } catch { std.sys.IoError { .. } => false }
+        if !ok_h {
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let atyp = hdr.view_of()[3u64]
+        let target_host = ""
+        if atyp == 3u8 {
+            let len_b = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut len_b, 1u64)? } catch { std.sys.IoError { .. } => false }
+            let nlen = len_b.view_of()[0u64].to_u64()
+            let rest = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut rest, nlen + 2u64)? } catch { std.sys.IoError { .. } => false }
+            target_host = std.text.from_utf8_lossy(rest.view_of()[0..nlen])
+        } else if atyp == 1u8 {
+            let tail = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut tail, 6u64)? } catch { std.sys.IoError { .. } => false }
+        } else if atyp == 4u8 {
+            let tail = std.bytes.Bytes.new()
+            let _ = try { net_read_exact(client, mut tail, 18u64)? } catch { std.sys.IoError { .. } => false }
+        }
+
+        let ok_r: [u8; 10] = [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8]
+        if target_host == "tls-probe.example.com" {
+            // Confirm CONNECT reached SOCKS5, then close immediately so TLS fails fast.
+            let _ = try { std.sys.Net.send(client, ok_r)? } catch { std.sys.IoError { .. } => () }
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+
+        let origin = try {
+            std.sys.Net.connect(std.sys.SocketAddr.localhost(origin_port), .None)?
+        } catch {
+            std.sys.IoError { .. } => {
+                let fail_r: [u8; 10] = [5u8, 4u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                let _ = try { std.sys.Net.send(client, fail_r)? } catch { std.sys.IoError { .. } => () }
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
+        }
+        let _ = try { std.sys.Net.send(client, ok_r)? } catch { std.sys.IoError { .. } => () }
+        let req_buf = std.bytes.Bytes.new()
+        let end_opt = try { net_read_until_hdr_end(client, mut req_buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if end_opt > 0u64 {
+            let _ = try { std.sys.Net.send(origin, req_buf.view_of()[0..end_opt])? } catch { std.sys.IoError { .. } => () }
+            let resp = std.bytes.Bytes.new()
+            let _ = try { net_read_all(origin, mut resp)? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Net.send(client, resp.view_of())? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Net.close_quiet(move origin)
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+test "ProxyHttpClient.Live WinHTTP GET and HTTPS CONNECT route through run_proxy_reactor" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, IdnaPassthrough, WinPlatformSys, ProxyHttpClient.Live } {
+        let listen_opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16i32 }
+        let origin_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts)?
+        defer std.sys.Net.close_quiet(move origin_l)
+        let origin_port = std.sys.Net.local_port(origin_l)?
+        let socks_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts)?
+        defer std.sys.Net.close_quiet(move socks_l)
+        let socks_port = std.sys.Net.local_port(socks_l)?
+        let http_port = pick_free_port(18930u16, .Some(socks_port))?
+
+        let socks_hits = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move socks_hits)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        let waker_slot = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+        defer std.sync.Shared.release_mutex_with(move waker_slot) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let ready_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+
+        let sh_s = socks_hits.share()
+        defer std.sync.Shared.release_atomic(move sh_s)
+        let ps_w = stop_flag.share()
+        defer std.sync.Shared.release_atomic(move ps_w)
+        let ws_w = waker_slot.share()
+        defer std.sync.Shared.release_mutex_with(move ws_w) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let rt_w = ready_ch.sink()
+        defer std.sync.Sink.release(move rt_w)
+
+        scope {
+            let origin_task = fork { run_mock_json_origin(origin_l) }
+            let socks_task = fork { run_mock_socks5_winhttp(socks_l, origin_port, sh_s) }
+            let proxy_task = fork { run_proxy_reactor(http_port, socks_port, ps_w, rt_w, ws_w) }
+            defer {
+                signal_proxy_stop(stop_flag, waker_slot)
+                let _ = is_port_open(socks_port, 50u64)
+                let _ = is_port_open(origin_port, 50u64)
+                let _ = std.tasks.Task.join_ok(move proxy_task)
+                let _ = std.tasks.Task.join_ok(move socks_task)
+                let _ = std.tasks.Task.join_ok(move origin_task)
+            }
+
+            let started = ready_ch.recv_timeout(5_000_000_000u64)
+            assert started is .Ok(.Ok(()))
+
+            // 1. Plain HTTP via real WinHTTP through our Blood HTTP->SOCKS5 proxy
+            let (status, body) = ProxyHttpClient.get_via_proxy(
+                http_port,
+                "http://ip-test.example.com/json",
+                "MinimalSSHVPN/1.0",
+                5000u32,
+            )?
+            assert status == 200u32
+            assert body.contains("198.51.100.42")
+            assert body.contains("Testland")
+            assert socks_hits.with({ a => a.load(.Acquire) }) == 1u64
+
+            // 2. HTTPS CONNECT via real WinHTTP (must NOT fail with ERROR_INVALID_PARAMETER -87 and must reach SOCKS5)
+            let tls_rc: i32 = try {
+                let _ = ProxyHttpClient.get_via_proxy(
+                    http_port,
+                    "https://tls-probe.example.com/",
+                    "MinimalSSHVPN/1.0",
+                    5000u32,
+                )?
+                0i32
+            } catch {
+                WinError { code, .. } => code
+            }
+            assert tls_rc != -87i32
+            assert socks_hits.with({ a => a.load(.Acquire) }) == 2u64
+        }
+    }
+}

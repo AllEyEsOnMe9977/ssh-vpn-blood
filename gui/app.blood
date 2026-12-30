@@ -1,0 +1,524 @@
+/// Full native Blood desktop GUI for Minimal SSH VPN (recreating `ssh_vpn.py:1066-1482` verbatim).
+/// `draw` and `on` are pure and emit `AppAction`s drained by `gui/main.blood`, making the entire
+/// UI testable headlessly via `ui.FakeShell` and `ui.OutlineText`.
+namespace gui
+
+pub const MAX_LOG_LINES: u64 = 500u64
+pub const WINDOW_W: f32 = 420.0
+pub const WINDOW_H: f32 = 630.0
+pub const WINDOW_TITLE: str = "Minimal SSH VPN"
+
+@derive(Eq, Show)
+pub enum IpDisplay {
+    Dash
+    Checking
+    Ok { value: str }
+    Failed
+}
+
+/// Pure side-effect commands emitted by `on` and executed by the actor loop in `main.blood`.
+@derive(Eq, Show)
+pub enum AppAction {
+    SaveAndConnect { cfg: core.Config }
+    Disconnect
+    TestIp { http_port: u16 }
+    OpenLogs
+    QuitClean
+}
+
+@derive(Eq, Show)
+pub enum AppMsg {
+    HostChanged { text: str }
+    PortChanged { text: str }
+    UserChanged { text: str }
+    PassChanged { text: str }
+    SocksChanged { text: str }
+    HttpChanged { text: str }
+    ToggleShowPass
+    ToggleSysProxy
+    ToggleAutoReconnect
+    ClickConnect
+    ClickTestIp
+    ClickOpenLogs
+    DrainTick
+    RequestClose
+    SmokeClose
+}
+
+pub struct AppState {
+    pub host: str = ""
+    pub port: str = "7085"
+    pub username: str = ""
+    pub password: str = ""
+    pub socks_port: str = "10908"
+    pub http_port: str = "10909"
+    pub set_system_proxy: bool = true
+    pub auto_reconnect: bool = true
+    pub show_pass: bool = false
+    pub disconnecting: bool = false
+    pub tunnel_state: core.TunnelState = .Disconnected
+    pub status_label: str = "Disconnected"
+    pub active_socks: Option<u16> = .None
+    pub active_http: Option<u16> = .None
+    pub ip_status: IpDisplay = .Dash
+    pub account_summary: str = ""
+    pub logs: Vec<str> = []
+    pub pending_actions: Vec<AppAction> = []
+    pub window_locked: bool = false
+}
+
+pub fn AppState.from_config(cfg: core.Config) -> AppState {
+    AppState {
+        host: cfg.host.clone()
+        port: "${cfg.port}"
+        username: cfg.username.clone()
+        password: cfg.password.clone()
+        socks_port: "${cfg.socks_port}"
+        http_port: "${cfg.http_port}"
+        set_system_proxy: cfg.set_system_proxy
+        auto_reconnect: cfg.auto_reconnect
+    }
+}
+
+pub fn AppState.append_log(mut s: AppState, hms: str, msg: str) {
+    if s.logs.len() >= MAX_LOG_LINES {
+        let _ = try { s.logs.remove(0u64)? } catch { std.NotFound {} => "" }
+    }
+    s.logs.push("[$hms] $msg")
+}
+
+pub fn AppState.drain_actions(mut s: AppState) -> Vec<AppAction> {
+    std.mem.replace(mut s.pending_actions, [])
+}
+
+pub fn truncate_status(label: str) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < label.len() && count < 36u64 {
+        let dec = std.text.decode_char(label, at)
+        at += dec.len
+        count += 1u64
+    }
+    label[0..at].clone()
+}
+
+pub fn format_endpoint_line(s: AppState) -> str {
+    let s_val = match s.active_socks {
+        .Some(p) => "$p"
+        .None => {
+            let t = s.socks_port.trim()
+            if t.is_empty() { "10908" } else { t }
+        }
+    }
+    let h_val = match s.active_http {
+        .Some(p) => "$p"
+        .None => {
+            let t = s.http_port.trim()
+            if t.is_empty() { "10909" } else { t }
+        }
+    }
+    "SOCKS5: 127.0.0.1:$s_val  |  HTTP: 127.0.0.1:$h_val"
+}
+
+/// Apply one background `core.UiEvent` to UI state (exact parity with `ssh_vpn.py:_drain_queue`).
+pub fn apply_ui_event(mut s: AppState, ev: core.UiEvent, hms: str) {
+    match ev {
+        .Log { msg } => s.append_log(hms, msg)
+        .Status { state, label } => {
+            s.tunnel_state = state
+            s.status_label = truncate_status(label)
+            match state {
+                .Connected => {
+                    s.disconnecting = false
+                    let hp: Option<u16> = match s.active_http {
+                        .Some(p) => .Some(p)
+                        .None => {
+                            try {
+                                let n = std.num.parse_u64(s.http_port.trim())?
+                                if n >= 1u64 && n <= 65535u64 { Option<u16>.Some(n.to_u16()) } else { Option<u16>.None }
+                            } catch {
+                                std.Malformed {} => Option<u16>.None
+                                std.Overflow {} => Option<u16>.None
+                            }
+                        }
+                    }
+                    if hp is .Some(port) {
+                        s.ip_status = .Checking
+                        s.pending_actions.push(.TestIp { http_port: port })
+                    }
+                }
+                .Connecting => {
+                    s.disconnecting = false
+                }
+                .Disconnected => {
+                    s.disconnecting = false
+                    s.active_socks = .None
+                    s.active_http = .None
+                    s.ip_status = .Dash
+                    s.account_summary = ""
+                }
+            }
+        }
+        .Account { summary } => {
+            s.account_summary = summary.clone()
+        }
+        .Ports { socks_port, http_port } => {
+            s.active_socks = .Some(socks_port)
+            s.active_http = .Some(http_port)
+        }
+        .IpResult { value } => {
+            if s.tunnel_state is .Connected {
+                s.ip_status = .Ok { value: value.clone() }
+                s.append_log(hms, "External IP via proxy: $value")
+            }
+        }
+        .IpError { msg } => {
+            if s.tunnel_state is .Connected {
+                s.ip_status = .Failed
+                s.append_log(hms, "IP check failed: $msg")
+            }
+        }
+        .EnableConnect => {
+            s.disconnecting = false
+        }
+    }
+}
+
+priv fn dark_input_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(col_input_bg())
+        color: .Some(col_text())
+        border: .Some(col_border())
+        border_w: 1.0
+        radius: 3.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        font: font_input()
+    })
+}
+
+priv fn field_label(mut v: ui.View<AppMsg>, key: str, text: str) {
+    let st = v.style(ui.Style { color: .Some(col_muted()), font: font_label() })
+    v.text(key, text, st)
+}
+
+priv fn draw_checkbox(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: AppMsg,
+) {
+    let row_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 2.0) })
+    v.row(key, ui.Box { gap: 8.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        let box_st = v.style(ui.Style {
+            bg: .Some(if checked { col_accent() } else { col_input_bg() })
+            border: .Some(if checked { col_accent() } else { col_border() })
+            border_w: 1.0
+            radius: 3.0
+        })
+        v.stack("box", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if checked {
+                let mark_st = v.style(ui.Style {
+                    color: .Some(col_text())
+                    font: ui.Font.sized(10.0, ui.FACE_BOLD)
+                })
+                v.text("chk", "✓", mark_st)
+            }
+        }
+        let lbl_st = v.style(ui.Style { color: .Some(col_text()), font: font_checkbox() })
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col_bg()) })
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        // 1. Header & status bar
+        let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 14.0) })
+        v.row("header", ui.Box { align: .Center, style: hdr_st }) { mut v =>
+            let title_st = v.style(ui.Style { color: .Some(col_text()), font: font_title() })
+            v.text("title", "Minimal SSH VPN", title_st)
+            v.space()
+            let dot_col = match s.tunnel_state {
+                .Connected => col_green()
+                .Connecting => col_amber()
+                .Disconnected => col_red()
+            }
+            let status_col = match s.tunnel_state {
+                .Connected => col_green()
+                .Connecting => col_amber()
+                .Disconnected => col_muted()
+            }
+            v.row("status_wrap", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                let dot_st = v.style(ui.Style { bg: .Some(dot_col), radius: 5.0 })
+                v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot_st })
+                let lbl_st = v.style(ui.Style { color: .Some(status_col), font: font_status() })
+                v.text("status_lbl", s.status_label, lbl_st)
+            }
+        }
+
+        // 2. Config card
+        let card_wrap_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+        v.col("card_wrap", ui.Box { style: card_wrap_st }) { mut v =>
+            let card_st = v.style(ui.Style {
+                bg: .Some(col_card())
+                border: .Some(col_border())
+                border_w: 1.0
+                radius: 4.0
+                pad: ui.Insets.xy(14.0, 12.0)
+            })
+            v.col("card", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                let input_st = dark_input_style(mut v)
+                let spec_fill = ui.FieldSpec { w: .Fill, h: .Fixed(30.0), font: .Some(font_input()), style: input_st }
+
+                // Row 1: Host + Port
+                v.row("row_hp", ui.Box { gap: 8.0 }) { mut v =>
+                    v.col("host_col", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        field_label(mut v, "lbl_host", "Host")
+                        v.field("host", "Host", s.host, spec_fill, { move next => AppMsg.HostChanged { text: next } })
+                    }
+                    v.col("port_col", ui.Box { w: .Fixed(82.0), gap: 3.0 }) { mut v =>
+                        field_label(mut v, "lbl_port", "Port")
+                        v.field("port", "Port", s.port, spec_fill, { move next => AppMsg.PortChanged { text: next } })
+                    }
+                }
+
+                // Row 2: Username
+                v.col("user_col", ui.Box { gap: 3.0 }) { mut v =>
+                    field_label(mut v, "lbl_user", "Username (case-sensitive)")
+                    v.field("user", "Username", s.username, spec_fill, { move next => AppMsg.UserChanged { text: next } })
+                }
+
+                // Row 3: Password + Show/Hide toggle
+                v.col("pass_col", ui.Box { gap: 3.0 }) { mut v =>
+                    field_label(mut v, "lbl_pass", "Password (case-sensitive)")
+                    v.row("pw_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        let displayed_pw = if s.show_pass { s.password.clone() } else { mask_bullets(s.password) }
+                        v.field("pass", "Password", displayed_pw, spec_fill, { move next => AppMsg.PassChanged { text: next } })
+                        let show_st = v.style(ui.Style {
+                            bg: .Some(col_border())
+                            hover_bg: .Some(col_btn_sec_hover())
+                            pressed_bg: .Some(col_btn_sec_hover())
+                            color: .Some(col_text())
+                            radius: 3.0
+                            font: font_btn_sm()
+                        })
+                        let show_lbl = if s.show_pass { "Hide" } else { "Show" }
+                        v.button_box("btn_show", show_lbl, .Fixed(58.0), .Fixed(30.0), show_st, .ToggleShowPass)
+                    }
+                }
+
+                // Row 4: Local SOCKS5 + HTTP Ports
+                v.row("row_local", ui.Box { gap: 8.0 }) { mut v =>
+                    v.col("socks_col", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        field_label(mut v, "lbl_socks", "Local SOCKS5 Port")
+                        v.field("socks", "Local SOCKS5 Port", s.socks_port, spec_fill, { move next => AppMsg.SocksChanged { text: next } })
+                    }
+                    v.col("http_col", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        field_label(mut v, "lbl_http", "Local HTTP Port")
+                        v.field("http", "Local HTTP Port", s.http_port, spec_fill, { move next => AppMsg.HttpChanged { text: next } })
+                    }
+                }
+
+                // Checkboxes
+                v.col("checks", ui.Box { gap: 3.0, pad: ui.Insets { top: 2.0, right: 0.0, bottom: 0.0, left: 0.0 } }) { mut v =>
+                    draw_checkbox(mut v, "chk_proxy", "Enable Windows System Proxy (VPN mode)", s.set_system_proxy, .ToggleSysProxy)
+                    draw_checkbox(mut v, "chk_reconn", "Auto-reconnect on drop", s.auto_reconnect, .ToggleAutoReconnect)
+                }
+            }
+        }
+
+        // 3. Action buttons row
+        let btn_row_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 12.0) })
+        v.row("btn_row", ui.Box { gap: 8.0, style: btn_row_st }) { mut v =>
+            let (conn_lbl, conn_bg, conn_hover) = match s.tunnel_state {
+                .Connected => ("Disconnect", col_red(), col_red_hover())
+                .Connecting => ("Cancel", col_amber(), col_amber_hover())
+                .Disconnected => ("Connect", col_accent(), col_accent_hover())
+            }
+            let conn_st = v.style(ui.Style {
+                bg: .Some(conn_bg)
+                hover_bg: .Some(conn_hover)
+                pressed_bg: .Some(conn_hover)
+                color: .Some(col_text())
+                radius: 3.0
+                opacity: if s.disconnecting { 0.55 } else { 1.0 }
+                font: font_btn_lg()
+            })
+            if s.disconnecting {
+                v.stack("btn_connect_disabled", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: conn_st }) { mut v =>
+                    let t_st = v.style(ui.Style { color: .Some(col_text()), font: font_btn_lg() })
+                    v.text("lbl", "Disconnecting...", t_st)
+                }
+            } else {
+                v.button_box("btn_connect", conn_lbl, .Fill, .Fixed(38.0), conn_st, .ClickConnect)
+            }
+
+            let test_enabled = s.tunnel_state is .Connected
+            let test_st = v.style(ui.Style {
+                bg: .Some(col_card())
+                hover_bg: .Some(if test_enabled { col_border() } else { col_card() })
+                pressed_bg: .Some(if test_enabled { col_border() } else { col_card() })
+                border: .Some(col_border())
+                border_w: 1.0
+                color: .Some(col_text())
+                radius: 3.0
+                opacity: if test_enabled { 1.0 } else { 0.45 }
+                font: font_btn_md()
+            })
+            if test_enabled {
+                v.button_box("btn_test", "Test IP", .Fixed(82.0), .Fixed(38.0), test_st, .ClickTestIp)
+            } else {
+                v.stack("btn_test_disabled", ui.Box { w: .Fixed(82.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: test_st }) { mut v =>
+                    let t_st = v.style(ui.Style { color: .Some(col_muted()), font: font_btn_md() })
+                    v.text("lbl", "Test IP", t_st)
+                }
+            }
+
+            let logs_st = v.style(ui.Style {
+                bg: .Some(col_card())
+                hover_bg: .Some(col_border())
+                pressed_bg: .Some(col_border())
+                border: .Some(col_border())
+                border_w: 1.0
+                color: .Some(col_text())
+                radius: 3.0
+                font: font_btn_md()
+            })
+            v.button_box("btn_logs", "Logs", .Fixed(62.0), .Fixed(38.0), logs_st, .ClickOpenLogs)
+        }
+
+        // 4. Info lines
+        let info_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+        v.col("info_col", ui.Box { gap: 3.0, style: info_st }) { mut v =>
+            let ep_st = v.style(ui.Style { color: .Some(col_muted()), font: font_mono() })
+            v.text("info_line", format_endpoint_line(s), ep_st)
+
+            let (ip_text, ip_col) = match s.ip_status {
+                .Dash => ("VPN IP: —", col_text())
+                .Checking => ("VPN IP: checking...", col_muted())
+                .Ok { value } => ("VPN IP: $value", col_green())
+                .Failed => ("VPN IP: check failed", col_amber())
+            }
+            let ip_st = v.style(ui.Style { color: .Some(ip_col), font: font_ip() })
+            v.text("ip_line", ip_text, ip_st)
+
+            let acct_st = v.style(ui.Style { color: .Some(col_muted()), font: font_account() })
+            v.text("acct_line", s.account_summary, acct_st)
+        }
+
+        // 5. Log box (scrollable monospace panel filling remaining height)
+        let log_outer_st = v.style(ui.Style {
+            pad: ui.Insets { top: 8.0, right: 18.0, bottom: 14.0, left: 18.0 }
+        })
+        v.col("log_outer", ui.Box { h: .Fill, style: log_outer_st }) { mut v =>
+            let log_box_st = v.style(ui.Style {
+                bg: .Some(col_input_bg())
+                border: .Some(col_border())
+                border_w: 1.0
+                radius: 3.0
+                pad: ui.Insets.all(6.0)
+                clip_children: true
+            })
+            v.scroll("logs", ui.Box { h: .Fill, gap: 2.0, style: log_box_st }) { mut v =>
+                let line_st = v.style(ui.Style { color: .Some(col_log_text()), font: font_mono() })
+                for i in 0u64..s.logs.len() {
+                    v.text("l$i", s.logs[i], line_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn app_on(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>, hms: str) {
+    match move msg {
+        .HostChanged { text } => { s.host = text }
+        .PortChanged { text } => { s.port = text }
+        .UserChanged { text } => { s.username = text }
+        .PassChanged { text } => {
+            if s.show_pass {
+                s.password = text
+            } else {
+                s.password = apply_masked_edit(s.password, text)
+            }
+        }
+        .SocksChanged { text } => { s.socks_port = text }
+        .HttpChanged { text } => { s.http_port = text }
+        .ToggleShowPass => { s.show_pass = !s.show_pass }
+        .ToggleSysProxy => { s.set_system_proxy = !s.set_system_proxy }
+        .ToggleAutoReconnect => { s.auto_reconnect = !s.auto_reconnect }
+        .ClickConnect => {
+            if !(s.tunnel_state is .Disconnected) {
+                if !s.disconnecting {
+                    s.disconnecting = true
+                    s.status_label = "Disconnecting..."
+                    s.append_log(hms, "Disconnecting...")
+                    s.pending_actions.push(.Disconnect)
+                }
+                return
+            }
+            let res: Result<core.Config, core.ConfigError> = try {
+                .Ok(core.validate_config_fields(
+                    s.host,
+                    s.port,
+                    s.username,
+                    s.password,
+                    s.socks_port,
+                    s.http_port,
+                    s.set_system_proxy,
+                    s.auto_reconnect,
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Err(e) => {
+                    s.append_log(hms, "Invalid config: ${e.message}")
+                }
+                .Ok(cfg) => {
+                    s.host = cfg.host.clone()
+                    s.port = "${cfg.port}"
+                    s.socks_port = "${cfg.socks_port}"
+                    s.http_port = "${cfg.http_port}"
+                    s.pending_actions.push(.SaveAndConnect { cfg })
+                }
+            }
+        }
+        .ClickTestIp => {
+            if !(s.tunnel_state is .Connected) {
+                s.append_log(hms, "Not connected — click Connect first.")
+                return
+            }
+            let hp: Option<u16> = match s.active_http {
+                .Some(p) => .Some(p)
+                .None => {
+                    try {
+                        let n = std.num.parse_u64(s.http_port.trim())?
+                        if n >= 1u64 && n <= 65535u64 { Option<u16>.Some(n.to_u16()) } else { Option<u16>.None }
+                    } catch {
+                        std.Malformed {} => Option<u16>.None
+                        std.Overflow {} => Option<u16>.None
+                    }
+                }
+            }
+            match hp {
+                .Some(port) => {
+                    s.ip_status = .Checking
+                    s.pending_actions.push(.TestIp { http_port: port })
+                }
+                .None => {
+                    s.append_log(hms, "Invalid HTTP port.")
+                }
+            }
+        }
+        .ClickOpenLogs => {
+            s.pending_actions.push(.OpenLogs)
+        }
+        .DrainTick => {}
+        .RequestClose | .SmokeClose => {
+            s.pending_actions.push(.QuitClean)
+            cmds.quit()
+        }
+    }
+}

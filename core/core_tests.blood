@@ -1,0 +1,627 @@
+/// Unit tests for config sanitization/JSON, banner parsing, proxy backup/restore (mocked Registry + MemFs),
+/// SOCKS5 encoding/decoding, HTTP request parsing, and IP check fallback logic.
+namespace core
+
+// ---------------------------------------------------------------------------
+// In-memory fake WinRegistry for zero-mutation testing
+// ---------------------------------------------------------------------------
+
+struct FakeRegState {
+    enable_exists: bool = true
+    enable_val: u32 = 0u32
+    server_exists: bool = false
+    server_val: str = ""
+    server_type: u32 = 1u32
+    override_exists: bool = false
+    override_val: str = ""
+    override_type: u32 = 1u32
+    notify_count: u64 = 0u64
+}
+
+service FakeRegCtrl {
+    fn get_enable() -> (bool, u32)
+    fn get_server() -> (bool, str, u32)
+    fn get_override() -> (bool, str, u32)
+    fn get_notify_count() -> u64
+}
+
+layer FakeWinReg(st: std.sync.Shared<std.sync.Mutex<FakeRegState>>): WinRegistry, FakeRegCtrl {
+    fn query_dword(_subkey: str, _name: str) -> RegDwordValue fails { WinError } {
+        st.with_mutex() { mut r => RegDwordValue { exists: r.enable_exists, value: r.enable_val } }
+    }
+    fn query_sz(_subkey: str, name: str) -> RegSzValue fails { WinError } {
+        st.with_mutex() { mut r =>
+            if name == "ProxyServer" {
+                RegSzValue { exists: r.server_exists, value: r.server_val.clone(), reg_type: r.server_type }
+            } else {
+                RegSzValue { exists: r.override_exists, value: r.override_val.clone(), reg_type: r.override_type }
+            }
+        }
+    }
+    fn set_dword(_subkey: str, _name: str, val: u32) fails { WinError } {
+        st.with_mutex() { mut r =>
+            r.enable_exists = true
+            r.enable_val = val
+        }
+    }
+    fn set_sz(_subkey: str, name: str, reg_type: u32, val: str) fails { WinError } {
+        st.with_mutex() { mut r =>
+            if name == "ProxyServer" {
+                r.server_exists = true
+                r.server_val = val.clone()
+                r.server_type = reg_type
+            } else {
+                r.override_exists = true
+                r.override_val = val.clone()
+                r.override_type = reg_type
+            }
+        }
+    }
+    fn delete_value(_subkey: str, name: str) fails { WinError } {
+        st.with_mutex() { mut r =>
+            if name == "ProxyServer" {
+                r.server_exists = false
+                r.server_val = ""
+            } else if name == "ProxyOverride" {
+                r.override_exists = false
+                r.override_val = ""
+            } else {
+                r.enable_exists = false
+                r.enable_val = 0u32
+            }
+        }
+    }
+    fn notify_proxy_change() {
+        st.with_mutex() { mut r => r.notify_count += 1u64 }
+    }
+    fn get_enable() -> (bool, u32) {
+        st.with_mutex() { mut r => (r.enable_exists, r.enable_val) }
+    }
+    fn get_server() -> (bool, str, u32) {
+        st.with_mutex() { mut r => (r.server_exists, r.server_val.clone(), r.server_type) }
+    }
+    fn get_override() -> (bool, str, u32) {
+        st.with_mutex() { mut r => (r.override_exists, r.override_val.clone(), r.override_type) }
+    }
+    fn get_notify_count() -> u64 {
+        st.with_mutex() { mut r => r.notify_count }
+    }
+}
+
+test "WinProxyManager enable, restore, restore_if_dirty, and force disable via MemFs + FakeWinReg" {
+    let reg = std.sync.Shared.new_mutex(FakeRegState {})
+    let reg_l = reg.share()
+    let mgr = WinProxyManager.new("proxy_backup.json")
+    defer {
+        mgr.release()
+        std.sync.Shared.release_mutex(move reg_l)
+        std.sync.Shared.release_mutex(move reg)
+    }
+    provide { std.sys.MemFs, FakeWinReg(reg_l) } {
+        // Enable writes backup first, updates HKCU proxy values, notifies WinINet.
+        mgr.enable(10909u16)?
+        assert mgr.is_active()
+        assert std.sys.Fs.exists("proxy_backup.json")?
+        assert FakeRegCtrl.get_enable() == (true, 1u32)
+        let (se, sv, st) = FakeRegCtrl.get_server()
+        assert se && sv == "127.0.0.1:10909" && st == REG_TYPE_SZ
+        let (oe, ov, _ot) = FakeRegCtrl.get_override()
+        assert oe && ov == PROXY_OVERRIDE_VALUE
+        assert FakeRegCtrl.get_notify_count() == 1u64
+
+        // Restore puts original state back (deletes previously absent ProxyServer/ProxyOverride) and removes backup.
+        let restored = mgr.restore(false)?
+        assert restored
+        assert !mgr.is_active()
+        assert !(std.sys.Fs.exists("proxy_backup.json")?)
+        assert FakeRegCtrl.get_enable() == (true, 0u32)
+        let (se2, _sv2, _st2) = FakeRegCtrl.get_server()
+        assert !se2
+        let (oe2, _ov2, _ot2) = FakeRegCtrl.get_override()
+        assert !oe2
+        assert FakeRegCtrl.get_notify_count() == 2u64
+
+        // restore_if_dirty recovers from an orphaned proxy_backup.json.
+        std.sys.write_text("proxy_backup.json", """
+{
+  "ProxyEnable": { "exists": true, "value": 0, "type": 4 },
+  "ProxyServer": { "exists": true, "value": "10.0.0.1:8080", "type": 1 },
+  "ProxyOverride": { "exists": false, "value": null, "type": null }
+}
+""")?
+        assert mgr.restore_if_dirty()?
+        let (se3, sv3, _st3) = FakeRegCtrl.get_server()
+        assert se3 && sv3 == "10.0.0.1:8080"
+        assert !(std.sys.Fs.exists("proxy_backup.json")?)
+
+        // force_disable_if_missing disables ProxyEnable even without a backup file.
+        mgr.restore(true)?
+        assert FakeRegCtrl.get_enable() == (true, 0u32)
+    }
+}
+
+test "property: sanitize_credential never contains CR or LF" (seed: u64, mut random: std.Tape) {
+    let raw: str = ""
+    let len = random.pick(24u64)
+    for _i in 0u64..len {
+        let ch = match random.pick(8u64) {
+            0u64 => "\r"
+            1u64 => "\n"
+            2u64 => " "
+            3u64 => "A"
+            4u64 => "z"
+            5u64 => "!"
+            6u64 => "9"
+            _ => "@"
+        }
+        raw.push(ch)
+    }
+    let clean = sanitize_credential(raw)
+    assert !clean.contains("\r")
+    assert !clean.contains("\n")
+    let _ = seed
+}
+
+test "property: sanitize_host never starts with http/https/ssh scheme" (seed: u64, mut random: std.Tape) {
+    let prefix = match random.pick(4u64) {
+        0u64 => "http://"
+        1u64 => "https://"
+        2u64 => "SSH://"
+        _ => ""
+    }
+    let body = "vpn.example.com"
+    let suffix = match random.pick(3u64) {
+        0u64 => "/path"
+        1u64 => "?q=1"
+        _ => "#frag"
+    }
+    let clean = sanitize_host("  $prefix$body$suffix  ")
+    assert clean == body
+    let _ = seed
+}
+
+// ---------------------------------------------------------------------------
+// Config tests
+// ---------------------------------------------------------------------------
+
+test "sanitize_host strips schemes, paths, queries, fragments, and whitespace" {
+    assert sanitize_host("  https://ir8.example.online/foo?bar=1#baz  ") == "ir8.example.online"
+    assert sanitize_host("HTTP://MyHost.COM:8080/x") == "MyHost.COM:8080"
+    assert sanitize_host("ssh://vpn.local/abc") == "vpn.local"
+    assert sanitize_host("plain.host.net") == "plain.host.net"
+}
+
+test "sanitize_credential preserves case and spaces, strips only CR/LF" {
+    assert sanitize_credential("  AbC 123\r\n") == "  AbC 123"
+    assert sanitize_credential("p@ss\nword\r!") == "p@ssword!"
+    assert sanitize_credential("CaseSensitive") == "CaseSensitive"
+}
+
+test "config json round-trip and partial merge" {
+    let sample = """
+{
+  "host": "https://test.example.com/path",
+  "port": 7085,
+  "username": "UserA",
+  "password": "Pass Word",
+  "socks_port": 10908,
+  "http_port": 10909,
+  "set_system_proxy": true,
+  "auto_reconnect": false
+}
+"""
+    let cfg = parse_config_json(sample)
+    assert cfg.host == "test.example.com"
+    assert cfg.port == 7085u16
+    assert cfg.username == "UserA"
+    assert cfg.password == "Pass Word"
+    assert cfg.socks_port == 10908u16
+    assert cfg.http_port == 10909u16
+    assert cfg.set_system_proxy == true
+    assert cfg.auto_reconnect == false
+
+    let encoded = encode_config_json(cfg)
+    let decoded = parse_config_json(encoded)
+    assert decoded == cfg
+
+    // Partial JSON keeps empty/safe defaults (no hardcoded credentials!).
+    let empty_cfg = parse_config_json("{}")
+    assert empty_cfg.host == ""
+    assert empty_cfg.username == ""
+    assert empty_cfg.password == ""
+    assert empty_cfg.port == 7085u16
+    assert empty_cfg.socks_port == 10908u16
+    assert empty_cfg.http_port == 10909u16
+}
+
+test "validate_config_fields rejects invalid inputs" {
+    let bad_host = try {
+        let _ = validate_config_fields("", "7085", "u", "p", "10908", "10909", true, true)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert bad_host
+
+    let bad_port = try {
+        let _ = validate_config_fields("a.com", "99999", "u", "p", "10908", "10909", true, true)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert bad_port
+
+    let bad_num = try {
+        let _ = validate_config_fields("a.com", "abc", "u", "p", "10908", "10909", true, true)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert bad_num
+
+    let ok = validate_config_fields("https://a.com/", "7085", "User", "Secret", "10908", "10909", true, false)?
+    assert ok.host == "a.com"
+    assert ok.username == "User"
+    assert ok.password == "Secret"
+}
+
+// ---------------------------------------------------------------------------
+// Banner parsing tests
+// ---------------------------------------------------------------------------
+
+test "parse_account_banner extracts Persian quota fields" {
+    let acct = AccountInfo {}
+    assert parse_account_banner(mut acct, "unrelated line") is .None
+    let s1 = parse_account_banner(mut acct, "روزهای مانده: 18")
+    assert s1 == .Some("18 days left")
+    let s2 = parse_account_banner(mut acct, "حجم مصرف شده: 12.5 GB")
+    assert s2 == .Some("Used: 12.5 GB • 18 days left")
+    let s3 = parse_account_banner(mut acct, "حجم کل: 50 GB")
+    assert s3 == .Some("12.5 / 50 GB • 18 days left")
+}
+
+test "channel open failed and auth failure matchers" {
+    assert is_channel_open_failed("channel 3: open failed: connect failed: Connection refused")
+    assert is_channel_open_failed("channel 128: open failed: administratively prohibited")
+    assert !is_channel_open_failed("channel : open failed:")
+    assert !is_channel_open_failed("Warning: Permanently added 'host'")
+    assert is_permanently_added_warning("Warning: Permanently added 'host' (ED25519) to the list")
+    assert is_auth_failure(["Permission denied, please try again."])
+    assert is_auth_failure(["ssh: authentication failed"])
+    assert !is_auth_failure(["Connection timed out"])
+}
+
+// ---------------------------------------------------------------------------
+// Proxy backup JSON parity test
+// ---------------------------------------------------------------------------
+
+test "proxy_backup json matches python schema verbatim" {
+    let py_json = """
+{
+  "ProxyEnable": {
+    "exists": true,
+    "value": 0,
+    "type": 4
+  },
+  "ProxyServer": {
+    "exists": false,
+    "value": null,
+    "type": null
+  },
+  "ProxyOverride": {
+    "exists": false,
+    "value": null,
+    "type": null
+  }
+}
+"""
+    let decoded = decode_proxy_backup(py_json)?
+    assert decoded.proxy_enable.exists == true
+    assert decoded.proxy_enable.value == .Some(0u32)
+    assert decoded.proxy_enable.reg_type == .Some(4u32)
+    assert decoded.proxy_server.exists == false
+    assert decoded.proxy_override.exists == false
+
+    let re_enc = encode_proxy_backup(decoded)
+    let decoded2 = decode_proxy_backup(re_enc)?
+    assert decoded == decoded2
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 tests
+// ---------------------------------------------------------------------------
+
+layer IdnaPassthrough: IdnaCodec {
+    fn to_ascii(host: str) -> str fails { WinError } { host.clone() }
+}
+
+test "socks5 connect encodes ipv4, ipv6, and domain with ATYP=3" {
+    provide { IdnaPassthrough } {
+        let req4 = encode_socks5_connect("1.2.3.4", 443u16)?
+        let v4 = req4.view_of()
+        assert v4.len == 10u64
+        assert v4[0u64] == 5u8 && v4[1u64] == 1u8 && v4[2u64] == 0u8 && v4[3u64] == 1u8
+        assert v4[4u64] == 1u8 && v4[5u64] == 2u8 && v4[6u64] == 3u8 && v4[7u64] == 4u8
+        assert v4[8u64] == 1u8 && v4[9u64] == 187u8
+
+        let req_dom = encode_socks5_connect("example.com", 80u16)?
+        let vd = req_dom.view_of()
+        assert vd[3u64] == 3u8
+        assert vd[4u64] == 11u8
+        assert vd[vd.len - 2u64] == 0u8 && vd[vd.len - 1u64] == 80u8
+
+        let req6 = encode_socks5_connect("[::1]", 8080u16)?
+        let v6 = req6.view_of()
+        assert v6.len == 22u64
+        assert v6[3u64] == 4u8
+        assert v6[19u64] == 1u8
+    }
+}
+
+test "socks5 reply parser handles fragmented replies and error codes" {
+    let ok_v4: [u8; 10] = [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8]
+    assert parse_socks5_reply(ok_v4[0..3]) is .Incomplete
+    assert parse_socks5_reply(ok_v4[0..9]) is .Incomplete
+    assert parse_socks5_reply(ok_v4[0..10]) == .Ok { consumed: 10u64 }
+
+    let rej: [u8; 4] = [5u8, 5u8, 0u8, 1u8]
+    match parse_socks5_reply(rej[0..4]) {
+        .Rejected { reason } => assert reason.contains("connection refused")
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP parsing & filtering tests
+// ---------------------------------------------------------------------------
+
+test "loopback bypass and non-routable probe filters" {
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("app.localhost.")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.5.6.7")
+    assert is_loopback_host("[::1]")
+    assert !is_loopback_host("example.com")
+
+    assert is_non_routable_probe("wpad")
+    assert is_non_routable_probe("printer.local")
+    assert is_non_routable_probe("router.lan.")
+    assert is_non_routable_probe("svc.internal")
+    assert !is_non_routable_probe("localhost")
+    assert !is_non_routable_probe("127.0.0.1")
+    assert !is_non_routable_probe("8.8.8.8")
+    assert !is_non_routable_probe("api.ipify.org")
+}
+
+test "parse_http_head handles CONNECT and plain HTTP header rewriting" {
+    let conn_raw = "CONNECT api.ipify.org:443 HTTP/1.1\r\nHost: api.ipify.org:443"
+    let conn_bytes = std.bytes.of_str(conn_raw)
+    match parse_http_head(conn_bytes)? {
+        .Connect { host, port } => {
+            assert host == "api.ipify.org"
+            assert port == 443u16
+        }
+        _ => assert false
+    }
+
+    let get_raw = "GET http://example.com:8080/hello?a=1 HTTP/1.1\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic xyz\r\nUser-Agent: Test"
+    let get_bytes = std.bytes.of_str(get_raw)
+    match parse_http_head(get_bytes)? {
+        .Forward { host, port, outgoing_head } => {
+            assert host == "example.com"
+            assert port == 8080u16
+            let out_s = outgoing_head.to_str()?
+            assert out_s.starts_with("GET /hello?a=1 HTTP/1.1\r\n")
+            assert out_s.contains("Host: example.com:8080\r\n")
+            assert out_s.contains("Connection: close\r\n")
+            assert !out_s.contains("Proxy-Connection")
+            assert !out_s.contains("Proxy-Authorization")
+        }
+        _ => assert false
+    }
+
+    let blocked_bytes = std.bytes.of_str("CONNECT wpad:80 HTTP/1.1\r\nHost: wpad")
+    let blocked = try {
+        let _ = parse_http_head(blocked_bytes)?
+        false
+    } catch {
+        HttpParseError { status, .. } => status == "502 Bad Gateway"
+    }
+    assert blocked
+}
+
+// ---------------------------------------------------------------------------
+// IP check fallback tests
+// ---------------------------------------------------------------------------
+
+layer MockIpPrimary: ProxyHttpClient {
+    fn get_via_proxy(_p: u16, url: str, _ua: str, _t: u32) -> (u32, str) fails { WinError } {
+        if url.contains("ipwho.is") {
+            return (200u32, r#"{"ip":"203.0.113.5","country":"Germany"}"#)
+        }
+        fail WinError { code: -1i32, message: "unexpected" }
+    }
+}
+
+layer MockIpFallback: ProxyHttpClient {
+    fn get_via_proxy(_p: u16, url: str, _ua: str, _t: u32) -> (u32, str) fails { WinError } {
+        if url.contains("ipwho.is") {
+            fail WinError { code: -1i32, message: "timeout" }
+        }
+        if url.contains("ipify.org") {
+            return (503u32, "busy")
+        }
+        (200u32, r#"{"query":"198.51.100.9","country":"Netherlands"}"#)
+    }
+}
+
+test "check_external_ip returns primary and falls back on error" {
+    provide { MockIpPrimary } {
+        assert check_external_ip(10909u16)? == "203.0.113.5 (Germany)"
+    }
+    provide { MockIpFallback } {
+        assert check_external_ip(10909u16)? == "198.51.100.9 (Netherlands)"
+    }
+}
+
+layer MockIpCountryFirst: ProxyHttpClient {
+    fn get_via_proxy(_p: u16, url: str, _ua: str, _t: u32) -> (u32, str) fails { WinError } {
+        if url.contains("ip-api.com") {
+            return (200u32, r#"{"status":"success","country":"Germany","query":"198.51.100.42"}"#)
+        }
+        fail WinError { code: -12002i32, message: "WinHTTP GET $url failed (ERROR_WINHTTP_TIMEOUT, code -12002)" }
+    }
+}
+
+layer MockIpAllFail: ProxyHttpClient {
+    fn get_via_proxy(_p: u16, url: str, _ua: str, _t: u32) -> (u32, str) fails { WinError } {
+        fail WinError { code: -12029i32, message: "WinHTTP GET $url failed (ERROR_WINHTTP_CANNOT_CONNECT, code -12029)" }
+    }
+}
+
+test "check_external_ip_detailed records all attempts and parses country-before-query JSON" {
+    provide { MockIpCountryFirst } {
+        let out = check_external_ip_detailed(10909u16)?
+        assert out.summary == "198.51.100.42 (Germany)"
+        assert out.attempts.len() == 3u64
+        assert out.attempts[0u64].contains("ERROR_WINHTTP_TIMEOUT")
+        assert out.attempts[2u64].contains("HTTP 200 OK")
+    }
+    provide { MockIpAllFail } {
+        let err_attempts: u64 = 0u64
+        let failed = try {
+            let _ = check_external_ip_detailed(10909u16)?
+            false
+        } catch {
+            IpCheckError { attempts, .. } => {
+                err_attempts = attempts.len()
+                true
+            }
+        }
+        assert failed
+        assert err_attempts == 3u64
+    }
+}
+
+layer FakeClock: LocalClock {
+    fn hms() -> (u32, u32, u32) { (2u32, 15u32, 30u32) }
+    fn ymd_hms() -> (u32, u32, u32, u32, u32, u32) { (2026u32, 12u32, 30u32, 2u32, 15u32, 30u32) }
+}
+
+test "SessionLogger creates logs dir, formats entries, redacts password, and prunes oldest logs" {
+    provide { std.sys.MemFs, FakeClock } {
+        let ldir = logs_dir_in("app")
+        std.sys.Fs.make_dir_all(ldir)?
+        std.sys.write_text(host_join(ldir, "vpn-2026-12-20_00-00-01-gui.log"), "old1")?
+        std.sys.write_text(host_join(ldir, "vpn-2026-12-20_00-00-02-gui.log"), "old2")?
+        std.sys.write_text(host_join(ldir, "vpn-2026-12-20_00-00-03-gui.log"), "old3")?
+        std.sys.write_text(host_join(ldir, "vpn-2026-12-20_00-00-04-gui.log"), "old4")?
+        std.sys.write_text(host_join(ldir, "vpn-2026-12-20_00-00-05-gui.log"), "old5")?
+
+        let logger = SessionLogger.open("app", "gui", 3u64)
+        defer logger.release()
+        assert logger.is_enabled()
+        assert logger.file_name() == "vpn-2026-12-30_02-15-30-gui.log"
+
+        logger.log("ERROR", "IP", "line1\nline2")
+        let cfg = Config {
+            host: "vpn.example.com"
+            port: 7085u16
+            username: "Alice"
+            password: "SuperSecretPass!"
+            socks_port: 10908u16
+            http_port: 10909u16
+            set_system_proxy: true
+            auto_reconnect: true
+        }
+        logger.log_config_summary(cfg)
+
+        let text = std.sys.Fs.read_text(logger.file_path())?
+        assert text.contains("[2026-12-30 02:15:30] [ERROR] [IP] line1 line2")
+        assert text.contains("password=<redacted>")
+        assert !text.contains("SuperSecretPass!")
+
+        let entries = std.sys.Fs.list(ldir)?
+        assert entries.len() == 3u64
+        assert std.sys.Fs.exists(host_join(ldir, "vpn-2026-12-20_00-00-04-gui.log"))?
+        assert std.sys.Fs.exists(host_join(ldir, "vpn-2026-12-20_00-00-05-gui.log"))?
+        assert std.sys.Fs.exists(logger.file_path())?
+    }
+}
+
+test "signal_tunnel_stop and reset_tunnel_stop support multi-cycle connect/disconnect without sticky wakeup" {
+    let shared = TunnelShared.new()
+    defer std.sync.Shared.release(move shared)
+    let stop_ch = std.sync.Channel.new<u8>(8u64)
+    defer std.sync.Channel.release(move stop_ch)
+
+    // Cycle 1: stop wakes immediately and returns true.
+    reset_tunnel_stop(shared, stop_ch)
+    signal_tunnel_stop(shared, stop_ch)
+    assert wait_stop_or_sleep(shared, stop_ch, 200u64) == true
+
+    // Cycle 2: reset clears stop token; wait_stop_or_sleep must actually sleep instead of spinning.
+    reset_tunnel_stop(shared, stop_ch)
+    let t0 = std.perf.now_ns()
+    let stopped = wait_stop_or_sleep(shared, stop_ch, 60u64)
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    assert stopped == false
+    assert elapsed_ms >= 30u64
+
+    // Signaling again during Cycle 2 returns true.
+    signal_tunnel_stop(shared, stop_ch)
+    assert wait_stop_or_sleep(shared, stop_ch, 200u64) == true
+}
+
+test "run_tunnel_worker emits Disconnected on user stop and preserves error label on missing ssh" {
+    let reg = std.sync.Shared.new_mutex(FakeRegState {})
+    let reg_l = reg.share()
+    let mgr = WinProxyManager.new("proxy_backup_test.json")
+    let shared = TunnelShared.new()
+    let stop_ch = std.sync.Channel.new<u8>(8u64)
+    let ev_ch = std.sync.Channel.new<UiEvent>(64u64)
+    let tx = ev_ch.sink()
+    defer {
+        std.sync.Sink.release(move tx)
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move stop_ch)
+        std.sync.Shared.release(move shared)
+        mgr.release()
+        std.sync.Shared.release_mutex(move reg_l)
+        std.sync.Shared.release_mutex(move reg)
+    }
+
+    let cfg = Config {
+        host: "vpn.example.com"
+        port: 7085u16
+        username: "Alice"
+        password: "Secret"
+        socks_port: 18980u16
+        http_port: 18981u16
+        set_system_proxy: false
+        auto_reconnect: true
+    }
+
+    provide { std.sys.MemFs, FakeWinReg(reg_l), std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, IdnaPassthrough, std.tasks.PoolTasks } {
+        // Case 1: User requested stop -> worker must emit Disconnected status.
+        reset_tunnel_stop(shared, stop_ch)
+        signal_tunnel_stop(shared, stop_ch)
+        run_tunnel_worker(cfg, false, .None, [], mgr, shared, stop_ch, tx)
+        let evs1: Vec<UiEvent> = []
+        let _ = ev_ch.drain(mut evs1)
+        let saw_disc = false
+        for ev in evs1 {
+            if ev == (.Status { state: .Disconnected, label: "Disconnected" }) {
+                saw_disc = true
+            }
+        }
+        assert saw_disc
+
+        // Case 2: Missing ssh.exe -> error label must NOT be overwritten by plain "Disconnected".
+        reset_tunnel_stop(shared, stop_ch)
+        run_tunnel_worker(cfg, false, .None, [], mgr, shared, stop_ch, tx)
+        let evs2: Vec<UiEvent> = []
+        let _ = ev_ch.drain(mut evs2)
+        let last_label = ""
+        for ev in evs2 {
+            if ev is .Status { state: .Disconnected, label } {
+                last_label = label.clone()
+            }
+        }
+        assert last_label.contains("OpenSSH")
+    }
+}

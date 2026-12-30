@@ -1,0 +1,11 @@
+/// Minimal SSH VPN console CLI entrypoint sharing the same core package.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    version: "1.0.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
+    ]
+}

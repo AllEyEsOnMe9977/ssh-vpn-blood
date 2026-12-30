@@ -1,0 +1,350 @@
+/// HTTP/1.x proxy request parser, header normalizer, loopback bypass, and non-routable probe filter.
+/// Exact parity with `ssh_vpn.py:418-687`.
+namespace core
+
+priv const NON_ROUTABLE_SUFFIXES: [str; 10] = [
+    ".local",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".arpa",
+    ".internal",
+    ".localdomain",
+    ".corp",
+    ".invalid",
+    ".test",
+]
+
+/// Trim whitespace, strip outer `[` `]`, strip trailing `.`, and ASCII-lowercase.
+pub fn normalize_host(host: str) -> str {
+    let s = host.trim()
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi && (s.byte(lo) == '[' || s.byte(lo) == ']') {
+        lo += 1u64
+    }
+    while hi > lo && (s.byte(hi - 1u64) == '[' || s.byte(hi - 1u64) == ']') {
+        hi -= 1u64
+    }
+    while hi > lo && s.byte(hi - 1u64) == '.' {
+        hi -= 1u64
+    }
+    std.text.ascii_lower_str(s[lo..hi].clone())
+}
+
+priv fn is_ip_literal(norm: str) -> bool {
+    let ok4 = try { let _ = std.sys.Ipv4Addr.parse(norm)?; true } catch { std.Malformed { .. } => false }
+    if ok4 { return true }
+    try { let _ = std.sys.Ipv6Addr.parse(norm)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Returns `true` for `localhost`, `*.localhost`, `127.0.0.0/8`, and `::1`.
+pub fn is_loopback_host(host: str) -> bool {
+    let norm = normalize_host(host)
+    if norm.is_empty() {
+        return false
+    }
+    if norm == "localhost" || norm.ends_with(".localhost") {
+        return true
+    }
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(norm)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v4 is .Some(ip) {
+        return ip.octets()[0u64] == 127u8
+    }
+    let v6: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(norm)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v6 is .Some(ip) {
+        let oct = ip.octets()
+        for i in 0u64..15u64 {
+            if oct[i] != 0u8 { return false }
+        }
+        return oct[15u64] == 1u8
+    }
+    false
+}
+
+/// Returns `true` for empty hosts, single-label non-IP names (e.g. `wpad`), and local probe suffixes.
+pub fn is_non_routable_probe(host: str) -> bool {
+    let norm = normalize_host(host)
+    if norm.is_empty() {
+        return true
+    }
+    if is_loopback_host(norm) {
+        return false
+    }
+    if is_ip_literal(norm) {
+        return false
+    }
+    if !norm.contains(".") {
+        return true
+    }
+    for suffix in NON_ROUTABLE_SUFFIXES {
+        if norm.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct HttpParseError {
+    pub status: str
+    pub message: str
+}
+
+/// Parse `host`, `host:port`, `[ipv6]`, or `[ipv6]:port`.
+pub fn parse_host_port(authority: str, default_port: u16) -> (str, u16) fails { HttpParseError } {
+    let a = authority.trim()
+    if a.is_empty() {
+        fail HttpParseError { status: "400 Bad Request", message: "Empty host" }
+    }
+    if a.starts_with("[") {
+        let end = a.find("]") catch {
+            std.NotFound {} => fail HttpParseError { status: "400 Bad Request", message: "Invalid IPv6 host: $a" }
+        }
+        let host = a[1u64..end].clone()
+        let rest = a[end + 1u64..a.len()]
+        if rest.starts_with(":") {
+            let p = parse_port_str(rest[1u64..rest.len()])?
+            return (host, p)
+        }
+        return (host, default_port)
+    }
+    let colon: Option<u64> = try { Option<u64>.Some(a.rfind(":")?) } catch { std.NotFound {} => Option<u64>.None }
+    if colon is .Some(idx) {
+        let host = a[0..idx].clone()
+        let p = parse_port_str(a[idx + 1u64..a.len()])?
+        return (host, p)
+    }
+    (a.clone(), default_port)
+}
+
+priv fn parse_port_str(s: str) -> u16 fails { HttpParseError } {
+    let n = std.num.parse_u64(s.trim()) catch {
+        std.Malformed {} => fail HttpParseError { status: "400 Bad Request", message: "Invalid port: $s" }
+        std.Overflow {} => fail HttpParseError { status: "400 Bad Request", message: "Port out of range: $s" }
+    }
+    if n < 1u64 || n > 65535u64 {
+        fail HttpParseError { status: "400 Bad Request", message: "Port out of range: $s" }
+    }
+    n.to_u16()
+}
+
+/// Find end offset (index right AFTER `\r\n\r\n`), or `.None` if incomplete.
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 {
+        return .None
+    }
+    let limit = buf.len - 3u64
+    for i in 0u64..limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+/// Parsed HTTP proxy request ready to dial upstream.
+pub enum ParsedProxyRequest {
+    Connect {
+        host: str
+        port: u16
+    }
+    Forward {
+        host: str
+        port: u16
+        outgoing_head: std.bytes.Bytes
+    }
+}
+
+priv fn split_crlf_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 1u64 < text.len() {
+        if text.byte(i) == '\r' && text.byte(i + 1u64) == '\n' {
+            lines.push(text[start..i].clone())
+            start = i + 2u64
+            i = start
+        } else {
+            i += 1u64
+        }
+    }
+    lines.push(text[start..text.len()].clone())
+    lines
+}
+
+priv fn parse_request_line(line: str) -> (str, str, str) fails { HttpParseError } {
+    let sp1 = line.find(" ") catch {
+        std.NotFound {} => fail HttpParseError { status: "400 Bad Request", message: "Malformed request line" }
+    }
+    let rest = line[sp1 + 1u64..line.len()]
+    let sp2 = rest.find(" ") catch {
+        std.NotFound {} => fail HttpParseError { status: "400 Bad Request", message: "Malformed request line" }
+    }
+    let method = line[0..sp1].clone()
+    let target = rest[0..sp2].clone()
+    let version = rest[sp2 + 1u64..rest.len()].clone()
+    (method, target, version)
+}
+
+/// Parse an absolute-form URL (`scheme://netloc/path?query`) for plain HTTP forwarding.
+priv fn split_absolute_url(target: str) -> Option<(str, u16, str)> fails { HttpParseError } {
+    let sep: Option<u64> = try { Option<u64>.Some(target.find("://")?) } catch { std.NotFound {} => Option<u64>.None }
+    let .Some(idx) = sep else { return .None }
+    let scheme = std.text.ascii_lower_str(target[0..idx].clone())
+    let after = target[idx + 3u64..target.len()]
+    if after.is_empty() {
+        return .None
+    }
+    let path_start = after.len()
+    for i in 0u64..after.len() {
+        let b = after.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            path_start = i
+            break
+        }
+    }
+    let authority = after[0..path_start]
+    if authority.is_empty() {
+        return .None
+    }
+    let default_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    // Strip optional userinfo (`user@host:port`).
+    let at_opt: Option<u64> = try { Option<u64>.Some(authority.rfind("@")?) } catch { std.NotFound {} => Option<u64>.None }
+    let host_port_str = match at_opt {
+        .Some(at_ix) => authority[at_ix + 1u64..authority.len()]
+        .None => authority
+    }
+    let (host, port) = parse_host_port(host_port_str, default_port)?
+    let raw_tail = after[path_start..after.len()]
+    // Drop URL fragment (`#...`).
+    let frag_idx = raw_tail.len()
+    for i in 0u64..raw_tail.len() {
+        if raw_tail.byte(i) == '#' {
+            frag_idx = i
+            break
+        }
+    }
+    let clean_tail = raw_tail[0..frag_idx]
+    let path: str = if clean_tail.is_empty() {
+        "/"
+    } else if clean_tail.starts_with("?") {
+        "/$clean_tail"
+    } else {
+        clean_tail.clone()
+    }
+    .Some((host, port, path))
+}
+
+/// Parse complete HTTP request headers (excluding trailing `\r\n\r\n` bytes).
+pub fn parse_http_head(raw_head_without_delim: [u8]) -> ParsedProxyRequest fails { HttpParseError } {
+    let header_text = std.text.from_windows_1252(raw_head_without_delim)
+    let lines = split_crlf_lines(header_text)
+    if lines.is_empty() {
+        fail HttpParseError { status: "400 Bad Request", message: "Empty request" }
+    }
+    let (method, target, version) = parse_request_line(lines[0u64])?
+    if std.text.ascii_lower_str(method) == "connect" {
+        let (dest_host, dest_port) = parse_host_port(target, 443u16)?
+        if dest_host.is_empty() {
+            fail HttpParseError { status: "400 Bad Request", message: "Missing CONNECT host" }
+        }
+        if is_non_routable_probe(dest_host) {
+            fail HttpParseError {
+                status: "502 Bad Gateway",
+                message: "Local/non-routable host blocked: $dest_host",
+            }
+        }
+        return .Connect { host: dest_host, port: dest_port }
+    }
+
+    let dest_host = ""
+    let dest_port: u16 = 80u16
+    let path = ""
+    if split_absolute_url(target)? is .Some((h, p, req_path)) {
+        dest_host = h
+        dest_port = p
+        path = req_path
+    } else {
+        let host_header = ""
+        for i in 1u64..lines.len() {
+            let line = lines[i]
+            if std.text.ascii_lower_str(line).starts_with("host:") {
+                host_header = line[5u64..line.len()].trim()
+                break
+            }
+        }
+        if host_header.is_empty() {
+            fail HttpParseError { status: "400 Bad Request", message: "Missing Host header" }
+        }
+        let (h, p) = parse_host_port(host_header, 80u16)?
+        dest_host = h
+        dest_port = p
+        path = if target.starts_with("/") { target.clone() } else { "/$target" }
+    }
+
+    if dest_host.is_empty() {
+        fail HttpParseError { status: "400 Bad Request", message: "Missing destination host" }
+    }
+    if is_non_routable_probe(dest_host) {
+        fail HttpParseError {
+            status: "502 Bad Gateway",
+            message: "Local/non-routable host blocked: $dest_host",
+        }
+    }
+
+    let rebuilt: Vec<str> = []
+    let saw_connection = false
+    let saw_host = false
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("proxy-connection:") || low.starts_with("proxy-authorization:") {
+            continue
+        }
+        if low.starts_with("connection:") {
+            rebuilt.push("Connection: close")
+            saw_connection = true
+        } else if low.starts_with("host:") {
+            saw_host = true
+            rebuilt.push(line.clone())
+        } else {
+            rebuilt.push(line.clone())
+        }
+    }
+    if !saw_host {
+        let default_p: u16 = if dest_port == 443u16 { 443u16 } else { 80u16 }
+        let host_val = if dest_host.contains(":") { "[$dest_host]" } else { dest_host.clone() }
+        let full_host = if dest_port != default_p { "$host_val:$dest_port" } else { host_val }
+        let _ = try { rebuilt.insert(0u64, "Host: $full_host")? } catch { std.NotFound {} => () }
+    }
+    if !saw_connection {
+        rebuilt.push("Connection: close")
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("$method $path $version\r\n")
+    for hdr in rebuilt {
+        out.push_str(hdr)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    .Forward { host: dest_host, port: dest_port, outgoing_head: move out }
+}
+
+/// Build an HTTP/1.1 plain-text error response with `Connection: close`.
+pub fn build_http_error(status_line: str, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let msg_len = message.len()
+    out.push_str("HTTP/1.1 $status_line\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: $msg_len\r\n\r\n")
+    out.push_str(message)
+    out
+}

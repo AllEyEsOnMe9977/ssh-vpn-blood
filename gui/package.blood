@@ -1,0 +1,26 @@
+/// Minimal SSH VPN desktop GUI (native Windows executable via Blood pkg/ui + Direct3D 12 + DirectWrite).
+Package {
+    name: "gui"
+    entry: "gui.main"
+    version: "1.0.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "motion", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: []
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    } }
+    windows: Windows {
+        product: "Minimal SSH VPN"
+        description: "Native Windows SSH VPN Client (Blood)"
+        company: "Minimal SSH VPN"
+        copyright: "2026"
+    }
+}

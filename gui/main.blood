@@ -1,0 +1,371 @@
+/// Desktop GUI entrypoint (`ssh-vpn.exe`, `/SUBSYSTEM:WINDOWS`).
+/// Uses Blood structured concurrency (`scope` + `fork`) with two background actors:
+/// - Tunnel actor (manages `ssh.exe` `IoChild` + `WSAPoll` HTTP->SOCKS5 proxy + Windows proxy)
+/// - IP-check actor (queries external IP through local proxy via WinHTTP / OS Schannel TLS)
+namespace gui
+
+enum TunnelCmd {
+    Start { cfg: core.Config }
+    Shutdown
+}
+
+@derive(Copy)
+enum IpCmd {
+    Check { http_port: u16 }
+    Shutdown
+}
+
+fn log_ui_event(logger: core.SessionLogger, ev: core.UiEvent) needs { std.sys.Fs, core.LocalClock } {
+    match ev {
+        .Log { msg } => {
+            let cat = if msg.starts_with("[ssh]") {
+                "SSH"
+            } else if msg.contains("system proxy") {
+                "WINPROXY"
+            } else {
+                "APP"
+            }
+            let lvl = if msg.starts_with("Error:") || msg.starts_with("Tunnel failed:") || msg.starts_with("Failed") {
+                "ERROR"
+            } else if msg.starts_with("Warning:") {
+                "WARN"
+            } else {
+                "INFO"
+            }
+            logger.log(lvl, cat, msg)
+        }
+        .Status { state, label } => {
+            let st_name = match state {
+                .Connected => "connected"
+                .Connecting => "connecting"
+                .Disconnected => "disconnected"
+            }
+            logger.log("INFO", "STATUS", "$st_name: $label")
+        }
+        .Account { summary } => {
+            if !summary.is_empty() {
+                logger.log("INFO", "ACCOUNT", summary)
+            }
+        }
+        .Ports { socks_port, http_port } => {
+            logger.log("INFO", "PROXY", "SOCKS5=127.0.0.1:$socks_port HTTP=127.0.0.1:$http_port")
+        }
+        .IpResult { value } => {
+            logger.log("INFO", "IP", "External IP via proxy: $value")
+        }
+        .IpError { msg } => {
+            logger.log("ERROR", "IP", "IP check failed: $msg")
+        }
+        .EnableConnect => {}
+    }
+}
+
+fn run_tunnel_actor(
+    cmd_rx: std.sync.Channel<TunnelCmd>,
+    ssh_exe_opt: Option<str>,
+    base_env: Vec<str>,
+    win_proxy: core.WinProxyManager,
+    shared: std.sync.Shared<core.TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+    ev_tx: std.sync.Sink<core.UiEvent>,
+    logger: core.SessionLogger,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, core.WinRegistry, core.IdnaCodec, core.LocalClock, std.tasks.Tasks } {
+    loop {
+        let cmd = cmd_rx.recv() catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match cmd {
+            .Shutdown => break
+            .Start { cfg } => {
+                core.reset_tunnel_stop(shared, stop_ch)
+                logger.log("INFO", "APP", "Connect requested.")
+                logger.log_config_summary(cfg)
+                let ssh_copy: Option<str> = match ssh_exe_opt {
+                    .Some(s) => .Some(s.clone())
+                    .None => .None
+                }
+                let env_copy: Vec<str> = []
+                for e in base_env {
+                    env_copy.push(e.clone())
+                }
+                core.run_tunnel_worker(cfg, false, ssh_copy, env_copy, win_proxy, shared, stop_ch, ev_tx)
+                logger.log("INFO", "APP", "Tunnel worker exited.")
+                let _ = ev_tx.try_send(.EnableConnect)
+            }
+        }
+    }
+}
+
+fn run_ip_actor(
+    cmd_rx: std.sync.Channel<IpCmd>,
+    ev_tx: std.sync.Sink<core.UiEvent>,
+    logger: core.SessionLogger,
+) needs { core.ProxyHttpClient, std.sys.Fs, core.LocalClock } {
+    loop {
+        let cmd = cmd_rx.recv() catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match cmd {
+            .Shutdown => break
+            .Check { http_port } => {
+                logger.log("INFO", "IP", "Starting IP check via 127.0.0.1:$http_port")
+                let res: Result<core.IpCheckOutcome, core.IpCheckError> = try {
+                    .Ok(core.check_external_ip_detailed(http_port)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match res {
+                    .Ok(outcome) => {
+                        for line in outcome.attempts {
+                            let lvl = if line.contains("-> ERROR:") || line.contains("invalid JSON") {
+                                "WARN"
+                            } else {
+                                "INFO"
+                            }
+                            logger.log(lvl, "IP", line)
+                        }
+                        let _ = ev_tx.try_send(.IpResult { value: outcome.summary })
+                    }
+                    .Err(e) => {
+                        for line in e.attempts {
+                            logger.log("ERROR", "IP", line)
+                        }
+                        let _ = ev_tx.try_send(.IpError { msg: e.message })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+        core.WinPlatformSys,
+        core.WinRegistry.Live,
+        core.ProxyHttpClient.Live,
+        core.LocalClock.Live,
+        core.IdnaCodec.Live,
+        ui.WindowHost,
+    } {
+        // Askpass fast-path when spawned by OpenSSH (`ssh.exe`) via `SSH_ASKPASS`.
+        if core.maybe_handle_askpass() {
+            return 0u8
+        }
+
+        let restore_proxy = false
+        let smoke = false
+        let i: u64 = 0u64
+        loop {
+            match std.sys.Env.arg(i) {
+                .Some(a) => {
+                    if a == "--restore-proxy" { restore_proxy = true }
+                    else if a == "--smoke-test-gui" { smoke = true }
+                    i += 1u64
+                }
+                .None => break
+            }
+        }
+
+        let app_dir = core.resolve_app_dir()
+        let cfg_path = core.config_path_in(app_dir)
+        let backup_path = core.backup_path_in(app_dir)
+        let win_proxy = core.WinProxyManager.new(backup_path)
+        defer win_proxy.release()
+
+        if restore_proxy {
+            let _ = try { win_proxy.restore(true)? } catch { core.WinError { .. } => false }
+            return 0u8
+        }
+
+        let logger = core.SessionLogger.open(app_dir, "gui")
+        defer logger.release()
+        logger.log("INFO", "APP", "App directory: $app_dir")
+
+        let cfg = core.load_config(cfg_path)
+        logger.log_config_summary(cfg)
+        let s = AppState.from_config(cfg)
+
+        if logger.is_enabled() {
+            s.append_log(core.format_local_hms(), "Session log: logs\\${logger.file_name()}")
+        }
+
+        // Recover proxy settings left behind if a previous session crashed.
+        let recovered = win_proxy.restore_if_dirty() catch {
+            core.WinError { .. } => false
+        }
+        if recovered {
+            logger.log("WARN", "WINPROXY", "Recovered Windows system proxy from previous session.")
+            s.append_log(core.format_local_hms(), "Recovered Windows system proxy from previous session.")
+        }
+
+        // Snapshot executable path, ssh.exe path, and base env on main thread (SystemEnv is non-shareable).
+        let askpass_exe = std.sys.Process.self_path() catch {
+            std.sys.IoError { .. } => "ssh-vpn.exe"
+        }
+        let ssh_exe_opt = core.find_ssh_exe()
+        match ssh_exe_opt {
+            .Some(p) => logger.log("INFO", "APP", "Found ssh.exe: $p")
+            .None => logger.log("WARN", "APP", "Windows OpenSSH (ssh.exe) not found.")
+        }
+        let base_env = core.build_base_env(askpass_exe)
+
+        let shared = core.TunnelShared.new()
+        defer std.sync.Shared.release(move shared)
+        let stop_ch = std.sync.Channel.new<u8>(8u64)
+        defer std.sync.Channel.release(move stop_ch)
+
+        let ev_ch = std.sync.Channel.new<core.UiEvent>(512u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let tun_cmd_ch = std.sync.Channel.new<TunnelCmd>(16u64)
+        defer std.sync.Channel.release(move tun_cmd_ch)
+        let ip_cmd_ch = std.sync.Channel.new<IpCmd>(16u64)
+        defer std.sync.Channel.release(move ip_cmd_ch)
+
+        let wp_w = win_proxy.share()
+        defer wp_w.release()
+        let sh_w = shared.share()
+        defer std.sync.Shared.release(move sh_w)
+        let ev_tx_t = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_tx_t)
+        let ev_tx_i = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_tx_i)
+        let log_t = logger.share()
+        defer log_t.release()
+        let log_i = logger.share()
+        defer log_i.release()
+
+        let runner = ui.app.Runner.open<u8, AppMsg>()
+        runner.set_quit_policy(.Ask)
+        defer runner.close()
+
+        let started_ns = std.perf.now_ns()
+
+        scope {
+            let tunnel_actor = fork {
+                run_tunnel_actor(tun_cmd_ch, ssh_exe_opt, base_env, wp_w, sh_w, stop_ch, ev_tx_t, log_t)
+            }
+            let ip_actor = fork {
+                run_ip_actor(ip_cmd_ch, ev_tx_i, log_i)
+            }
+            defer {
+                core.signal_tunnel_stop(shared, stop_ch)
+                let _ = tun_cmd_ch.try_send(.Shutdown)
+                let _ = ip_cmd_ch.try_send(.Shutdown)
+                let _ = std.tasks.Task.join_ok(move tunnel_actor)
+                let _ = std.tasks.Task.join_ok(move ip_actor)
+            }
+
+            loop {
+                let keep = runner.next(
+                    mut s,
+                    { _st, mut sh =>
+                        sh.window_with(0u8, WINDOW_TITLE, ui.app.WindowSpec {
+                            kind: .Standard {
+                                initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }
+                                min: .Some(ui.Size { w: WINDOW_W, h: WINDOW_H })
+                                close: .Ask
+                            }
+                            theme: .Dark
+                        })
+                        sh.on_close(.RequestClose)
+                        sh.on_quit(.RequestClose)
+                        sh.every("drain", std.time.millis(100), .DrainTick)
+                        if smoke {
+                            sh.at("smoke_close", started_ns + 400_000_000u64, .SmokeClose)
+                        }
+                    },
+                    { _id, st, mut v => app_draw(st, mut v) },
+                    { mut st, move msg, mut cmds =>
+                        let hms = core.format_local_hms()
+                        app_on(mut st, move msg, mut cmds, hms)
+                    },
+                )
+
+                // Lock native window non-resizable after first paint (exact parity with Tkinter resizable(False, False)).
+                if !s.window_locked && !smoke {
+                    if core.lock_window_fixed(WINDOW_TITLE) {
+                        s.window_locked = true
+                    }
+                }
+
+                // Drain background worker events into UI state.
+                let batch: Vec<core.UiEvent> = []
+                let drained = ev_ch.drain(mut batch)
+                if drained > 0u64 {
+                    let hms = core.format_local_hms()
+                    for ev in batch {
+                        log_ui_event(logger, ev)
+                        apply_ui_event(mut s, ev, hms)
+                    }
+                    runner.invalidate_all()
+                }
+
+                // Execute pure actions emitted by `app_on` / `apply_ui_event`.
+                let actions = s.drain_actions()
+                let quitting = false
+                for act in actions {
+                    match act {
+                        .SaveAndConnect { cfg } => {
+                            let saved = try {
+                                core.save_config(cfg_path, cfg)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            if !saved {
+                                logger.log("WARN", "CONFIG", "Failed to save config.json")
+                                s.append_log(core.format_local_hms(), "Warning: failed to save config.json")
+                            }
+                            let _ = tun_cmd_ch.try_send(.Start { cfg: core.Config.clone_owned(cfg) })
+                        }
+                        .Disconnect => {
+                            logger.log("INFO", "APP", "Disconnect requested by user.")
+                            core.signal_tunnel_stop(shared, stop_ch)
+                        }
+                        .TestIp { http_port } => {
+                            let _ = ip_cmd_ch.try_send(.Check { http_port })
+                        }
+                        .OpenLogs => {
+                            let dir = logger.dir_path()
+                            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+                            let opened = core.open_folder(dir)
+                            if opened {
+                                logger.log("INFO", "APP", "Opened logs folder: $dir")
+                            } else {
+                                logger.log("WARN", "APP", "Failed to open logs folder: $dir")
+                                s.append_log(core.format_local_hms(), "Logs folder: $dir")
+                            }
+                        }
+                        .QuitClean => {
+                            quitting = true
+                            logger.log("INFO", "APP", "Window close / quit requested.")
+                            core.signal_tunnel_stop(shared, stop_ch)
+                            let _ = tun_cmd_ch.try_send(.Shutdown)
+                            let _ = ip_cmd_ch.try_send(.Shutdown)
+                            runner.request_quit()
+                        }
+                    }
+                }
+
+                if !keep || quitting {
+                    break
+                }
+            }
+        }
+
+        // Final safety net: guarantee Windows system proxy is restored before process exit.
+        if win_proxy.is_active() {
+            logger.log("WARN", "WINPROXY", "Restoring active system proxy during final shutdown.")
+            let _ = try { win_proxy.restore(false)? } catch { core.WinError { .. } => false }
+        }
+        logger.log("INFO", "APP", "Session ended cleanly.")
+        0u8
+    }
+}

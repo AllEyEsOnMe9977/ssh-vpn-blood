@@ -1,0 +1,254 @@
+/// Application configuration, input sanitization, validation, and JSON persistence.
+/// 100% schema-compatible with `ssh-vpn-client/config.json`.
+namespace core
+
+/// Persisted VPN configuration. No credentials are hardcoded in source defaults.
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub host: str = ""
+    pub port: u16 = 7085u16
+    pub username: str = ""
+    pub password: str = ""
+    pub socks_port: u16 = 10908u16
+    pub http_port: u16 = 10909u16
+    pub set_system_proxy: bool = true
+    pub auto_reconnect: bool = true
+}
+
+pub fn Config.defaults() -> Config {
+    Config {}
+}
+
+pub fn Config.clone_owned(c: Config) -> Config {
+    Config {
+        host: c.host.clone()
+        port: c.port
+        username: c.username.clone()
+        password: c.password.clone()
+        socks_port: c.socks_port
+        http_port: c.http_port
+        set_system_proxy: c.set_system_proxy
+        auto_reconnect: c.auto_reconnect
+    }
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Strip whitespace, URL schemes (`http://`, `https://`, `ssh://` case-insensitively),
+/// and trailing `/...`, `?...`, `#...` parts from pasted hosts.
+pub fn sanitize_host(raw: str) -> str {
+    let s = raw.trim()
+    let low = std.text.ascii_lower_str(s)
+    let stripped: str = if low.starts_with("https://") {
+        s[8..s.len()].clone()
+    } else if low.starts_with("http://") {
+        s[7..s.len()].clone()
+    } else if low.starts_with("ssh://") {
+        s[6..s.len()].clone()
+    } else {
+        s
+    }
+    let end = stripped.len()
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    stripped[0..end].trim()
+}
+
+/// Preserve exact case and spaces; strip only CR and LF newlines.
+pub fn sanitize_credential(raw: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != '\r' && b != '\n' {
+            if b < 128u8 {
+                std.text.push_byte(mut out, b)
+            } else {
+                // Copy multi-byte UTF-8 safely via char decoding below.
+                return sanitize_credential_utf8(raw)
+            }
+        }
+    }
+    out
+}
+
+priv fn sanitize_credential_utf8(raw: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, raw.len())
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        at += dec.len
+        if dec.c != '\r' && dec.c != '\n' {
+            std.text.push_char(mut out, dec.c)
+        }
+    }
+    out
+}
+
+priv fn parse_port_opt(text: str, fallback: u16) -> u16 {
+    let t = text.trim()
+    let parsed: Option<u16> = try {
+        let n = std.num.parse_u64(t)?
+        if n >= 1u64 && n <= 65535u64 { Option<u16>.Some(n.to_u16()) } else { Option<u16>.None }
+    } catch {
+        std.Malformed {} => Option<u16>.None
+        std.Overflow {} => Option<u16>.None
+    }
+    parsed ?? fallback
+}
+
+priv fn parse_port_strict(text: str) -> u16 fails { ConfigError } {
+    let t = text.trim()
+    let n = std.num.parse_u64(t) catch {
+        std.Malformed {} => fail ConfigError { message: "Ports must be valid numbers." }
+        std.Overflow {} => fail ConfigError { message: "Ports must be between 1 and 65535." }
+    }
+    if n < 1u64 || n > 65535u64 {
+        fail ConfigError { message: "Ports must be between 1 and 65535." }
+    }
+    n.to_u16()
+}
+
+/// Validate form strings and produce a sanitized `Config` matching `ssh_vpn.py:_collect_config`.
+pub fn validate_config_fields(
+    raw_host: str,
+    raw_port: str,
+    raw_user: str,
+    raw_pass: str,
+    raw_socks: str,
+    raw_http: str,
+    set_system_proxy: bool,
+    auto_reconnect: bool,
+) -> Config fails { ConfigError } {
+    let host = sanitize_host(raw_host)
+    let username = sanitize_credential(raw_user)
+    let password = sanitize_credential(raw_pass)
+    let port = parse_port_strict(raw_port)?
+    let socks_port = parse_port_strict(raw_socks)?
+    let http_port = parse_port_strict(raw_http)?
+    if host.is_empty() {
+        fail ConfigError { message: "Host is required." }
+    }
+    if username.is_empty() || password.is_empty() {
+        fail ConfigError { message: "Username and Password are required." }
+    }
+    Config {
+        host,
+        port,
+        username,
+        password,
+        socks_port,
+        http_port,
+        set_system_proxy,
+        auto_reconnect,
+    }
+}
+
+priv fn cursor_port_or(c: std.json.Cursor, key: str, fallback: u16) -> u16 {
+    let opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(fc) = opt else { return fallback }
+    let as_i: Option<i64> = try { .Some(fc.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if as_i is .Some(v) {
+        if v >= 0i64 && v <= 65535i64 { return v.to_u16() }
+        return fallback
+    }
+    let as_s: Option<str> = try { .Some(fc.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if as_s is .Some(s) {
+        return parse_port_opt(s, fallback)
+    }
+    fallback
+}
+
+/// Decode JSON text tolerantly, merging present fields over defaults and sanitizing values.
+pub fn parse_config_json(text: str) -> Config {
+    let cfg = Config.defaults()
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return cfg }
+    if !(kind is .Object) {
+        return cfg
+    }
+    let h = try { cur.opt_str("host")? } catch { std.json.Bad { .. } => .None }
+    if h is .Some(v) { cfg.host = sanitize_host(v) }
+    let u = try { cur.opt_str("username")? } catch { std.json.Bad { .. } => .None }
+    if u is .Some(v) { cfg.username = sanitize_credential(v) }
+    let p = try { cur.opt_str("password")? } catch { std.json.Bad { .. } => .None }
+    if p is .Some(v) { cfg.password = sanitize_credential(v) }
+    cfg.port = cursor_port_or(cur, "port", cfg.port)
+    cfg.socks_port = cursor_port_or(cur, "socks_port", cfg.socks_port)
+    cfg.http_port = cursor_port_or(cur, "http_port", cfg.http_port)
+    let sp = try { cur.opt_bool("set_system_proxy")? } catch { std.json.Bad { .. } => .None }
+    if sp is .Some(v) { cfg.set_system_proxy = v }
+    let ar = try { cur.opt_bool("auto_reconnect")? } catch { std.json.Bad { .. } => .None }
+    if ar is .Some(v) { cfg.auto_reconnect = v }
+    cfg
+}
+
+/// Encode `Config` as pretty-printed 2-space indented JSON with trailing newline.
+pub fn encode_config_json(cfg: Config) -> str {
+    let clean = Config {
+        host: sanitize_host(cfg.host)
+        port: cfg.port
+        username: sanitize_credential(cfg.username)
+        password: sanitize_credential(cfg.password)
+        socks_port: cfg.socks_port
+        http_port: cfg.http_port
+        set_system_proxy: cfg.set_system_proxy
+        auto_reconnect: cfg.auto_reconnect
+    }
+    let raw = std.json.encode<Config>(clean)
+    let pretty = std.json.format_pretty_with(raw, std.json.PrettyOptions { indent: 2u64 }) catch { std.json.Bad { .. } => raw }
+    pretty.push("\n")
+    pretty
+}
+
+/// Load `config.json` from `path`, falling back to empty/safe defaults on missing or invalid file.
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } {
+    let text: str = try {
+        if !std.sys.Fs.exists(path)? {
+            return Config.defaults()
+        }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Config.defaults()
+        std.Malformed { .. } => return Config.defaults()
+    }
+    parse_config_json(text)
+}
+
+/// Save `Config` to `path` as pretty UTF-8 JSON.
+pub fn save_config(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, encode_config_json(cfg))?
+}
+
+pub fn host_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// Directory containing the running executable (used for `config.json`, `proxy_backup.json`, and `logs\`).
+pub fn resolve_app_dir() -> str needs { std.sys.Process } {
+    let self_p = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => return "."
+    }
+    let p = std.path.parent_in(std.path.host_flavor(), self_p) catch {
+        std.NotFound {} => return "."
+    }
+    if p.is_empty() { "." } else { p }
+}
+
+pub fn config_path_in(dir: str) -> str {
+    host_join(dir, "config.json")
+}
+
+pub fn backup_path_in(dir: str) -> str {
+    host_join(dir, "proxy_backup.json")
+}

@@ -1,0 +1,540 @@
+/// SSH tunnel supervisor over Windows built-in OpenSSH (`ssh.exe`), `std.sys.IoChild`,
+/// `HttpToSocks5Proxy`, `WinProxyManager`, and auto-reconnect loop.
+namespace core
+
+/// Connection state displayed in the GUI status dot/label and CLI output.
+@derive(Copy, Eq, Show)
+pub enum TunnelState {
+    Disconnected
+    Connecting
+    Connected
+}
+
+/// Typed events emitted by `SshTunnelManager` and `check_external_ip` to the GUI or CLI.
+@derive(Eq, Show)
+pub enum UiEvent {
+    Log { msg: str }
+    Status { state: TunnelState, label: str }
+    Account { summary: str }
+    Ports { socks_port: u16, http_port: u16 }
+    IpResult { value: str }
+    IpError { msg: str }
+    EnableConnect
+}
+
+/// Locate Windows built-in `ssh.exe` from `PATH`, falling back to `System32\OpenSSH\ssh.exe`.
+pub fn find_ssh_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let parts = path_env.split(";")
+        for dir in parts {
+            let d = dir.trim()
+            if d.is_empty() { continue }
+            let cand = host_join(d, "ssh.exe")
+            let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+            if exists {
+                return .Some(cand)
+            }
+        }
+    }
+    let fallback = "C:\\WINDOWS\\System32\\OpenSSH\\ssh.exe"
+    let exists = std.sys.Fs.exists(fallback) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return .Some(fallback.clone())
+    }
+    .None
+}
+
+/// Build the exact OpenSSH argument list matching `ssh_vpn.py:_spawn_ssh`.
+pub fn build_ssh_args(cfg: Config, socks_port: u16) -> Vec<str> {
+    let host = sanitize_host(cfg.host)
+    let user = sanitize_credential(cfg.username)
+    [
+        "-N",
+        "-D",
+        "127.0.0.1:$socks_port",
+        "-p",
+        "${cfg.port}",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=NUL",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "TCPKeepAlive=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+        "-o",
+        "PubkeyAuthentication=no",
+        "-o",
+        "PreferredAuthentications=password,keyboard-interactive",
+        "$user@$host",
+    ]
+}
+
+priv fn should_skip_env_key(key: str) -> bool {
+    let up = std.text.ascii_upper_str(key)
+    up == "SSH_ASKPASS"
+        || up == "SSH_ASKPASS_REQUIRE"
+        || up == "DISPLAY"
+        || up == "SSH_VPN_PASS"
+        || up == "SSH_VPN_ASKPASS_MODE"
+}
+
+/// Build an environment snapshot with askpass variables injected, safe to pass into worker tasks.
+pub fn build_base_env(askpass_exe: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let entries = std.sys.Env.vars_bytes()
+    for e in entries {
+        let k = std.text.from_utf8_lossy(e.key.view_of())
+        let v = std.text.from_utf8_lossy(e.value.view_of())
+        if k.is_empty() || should_skip_env_key(k) {
+            continue
+        }
+        out.push("$k=$v")
+    }
+    out.push("SSH_ASKPASS=$askpass_exe")
+    out.push("SSH_ASKPASS_REQUIRE=force")
+    out.push("DISPLAY=none")
+    out.push("SSH_VPN_ASKPASS_MODE=1")
+    out
+}
+
+priv fn clone_env_with_password(base_env: Vec<str>, password: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in base_env {
+        out.push(entry.clone())
+    }
+    out.push("SSH_VPN_PASS=$password")
+    out
+}
+
+priv fn emit_event(tx: std.sync.Sink<UiEvent>, move ev: UiEvent) {
+    let _ = tx.try_send(move ev)
+}
+
+priv fn drain_stderr_lines(
+    mut err_acc: std.bytes.Bytes,
+    mut last_lines: Vec<str>,
+    mut acct: AccountInfo,
+    verbose: bool,
+    tx: std.sync.Sink<UiEvent>,
+) {
+    loop {
+        let view = err_acc.view_of()
+        let nl_opt: Option<u64> = {
+            let found: Option<u64> = .None
+            for i in 0u64..view.len {
+                if view[i] == '\n' {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        }
+        let .Some(nl_idx) = nl_opt else { break }
+        let line = std.text.from_utf8_lossy(view[0..nl_idx]).trim()
+        err_acc.consume(nl_idx + 1u64)
+        if line.is_empty() { continue }
+        if is_permanently_added_warning(line) { continue }
+        if parse_account_banner(mut acct, line) is .Some(summary) {
+            emit_event(tx, .Account { summary })
+        }
+        if !verbose && is_channel_open_failed(line) { continue }
+        if last_lines.len() >= 25u64 {
+            let _ = try { last_lines.remove(0u64)? } catch { std.NotFound {} => "" }
+        }
+        last_lines.push(line.clone())
+        emit_event(tx, .Log { msg: "[ssh] $line" })
+    }
+}
+
+priv fn flush_remaining_stderr(
+    mut err_acc: std.bytes.Bytes,
+    mut last_lines: Vec<str>,
+    mut acct: AccountInfo,
+    verbose: bool,
+    tx: std.sync.Sink<UiEvent>,
+) {
+    if err_acc.is_empty() { return }
+    let line = std.text.from_utf8_lossy(err_acc.view_of()).trim()
+    err_acc.clear()
+    if line.is_empty() || is_permanently_added_warning(line) { return }
+    if parse_account_banner(mut acct, line) is .Some(summary) {
+        emit_event(tx, .Account { summary })
+    }
+    if !verbose && is_channel_open_failed(line) { return }
+    if last_lines.len() >= 25u64 {
+        let _ = try { last_lines.remove(0u64)? } catch { std.NotFound {} => "" }
+    }
+    last_lines.push(line.clone())
+    emit_event(tx, .Log { msg: "[ssh] $line" })
+}
+
+priv fn restore_proxy_if_active(
+    win_proxy: WinProxyManager,
+    tx: std.sync.Sink<UiEvent>,
+) needs { WinRegistry, std.sys.Fs } {
+    if win_proxy.is_active() {
+        let restored: Result<bool, WinError> = try {
+            .Ok(win_proxy.restore(false)?)
+        } catch {
+            e => .Err(e)
+        }
+        match restored {
+            .Ok(true) => emit_event(tx, .Log { msg: "Windows system proxy restored." })
+            .Ok(false) => {}
+            .Err(e) => emit_event(tx, .Log { msg: "Warning: failed to restore system proxy: ${e.message}" })
+        }
+    }
+}
+
+/// Thread-safe handle shared between the GUI/CLI and the tunnel worker task.
+pub struct TunnelShared {
+    pub connected: std.sync.Atomic<bool>
+    pub stop_requested: std.sync.Atomic<bool>
+    pub active_socks_port: std.sync.Atomic<u64>
+    pub active_http_port: std.sync.Atomic<u64>
+    pub running: std.sync.Atomic<bool>
+}
+
+pub fn TunnelShared.new() -> std.sync.Shared<TunnelShared> {
+    std.sync.Shared.new(TunnelShared {
+        connected: std.sync.Atomic.new(false)
+        stop_requested: std.sync.Atomic.new(false)
+        active_socks_port: std.sync.Atomic.new(0u64)
+        active_http_port: std.sync.Atomic.new(0u64)
+        running: std.sync.Atomic.new(false)
+    })
+}
+
+pub fn signal_tunnel_stop(
+    shared: std.sync.Shared<TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+) {
+    shared.with() { st => st.stop_requested.store(true, .Release) }
+    let _ = stop_ch.try_send(1u8)
+}
+
+pub fn reset_tunnel_stop(
+    shared: std.sync.Shared<TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+) {
+    let drained: Vec<u8> = []
+    let _ = stop_ch.drain(mut drained)
+    shared.with() { st =>
+        st.stop_requested.store(false, .Release)
+        st.running.store(true, .Release)
+    }
+}
+
+pub fn wait_stop_or_sleep(
+    shared: std.sync.Shared<TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+    wait_ms: u64,
+) -> bool {
+    if shared.with({ st => st.stop_requested.load(.Acquire) }) {
+        return true
+    }
+    let _ = stop_ch.recv_timeout(wait_ms * 1_000_000u64)
+    shared.with({ st => st.stop_requested.load(.Acquire) })
+}
+
+/// Main supervisor loop executed on a background worker thread.
+pub fn run_tunnel_worker(
+    cfg: Config,
+    verbose: bool,
+    ssh_exe_opt: Option<str>,
+    base_env: Vec<str>,
+    win_proxy: WinProxyManager,
+    shared: std.sync.Shared<TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+    tx: std.sync.Sink<UiEvent>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, WinRegistry, IdnaCodec, std.tasks.Tasks } {
+    defer {
+        shared.with() { st =>
+            st.connected.store(false, .Release)
+            st.running.store(false, .Release)
+        }
+    }
+
+    let emitted_disconnected = false
+    let host = sanitize_host(cfg.host)
+    let port = cfg.port
+    let username = sanitize_credential(cfg.username)
+    let password = sanitize_credential(cfg.password)
+
+    if host.is_empty() || username.is_empty() || password.is_empty() {
+        emit_event(tx, .Log { msg: "Error: Host, Username, and Password are required." })
+        emit_event(tx, .Status { state: .Disconnected, label: "Error: missing credentials" })
+        return
+    }
+
+    while !shared.with({ st => st.stop_requested.load(.Acquire) }) {
+        shared.with() { st => st.connected.store(false, .Release) }
+        emit_event(tx, .Account { summary: "" })
+
+        let socks_res: Result<u16, PortError> = try {
+            .Ok(pick_free_port(cfg.socks_port, .None)?)
+        } catch {
+            e => .Err(e)
+        }
+        let active_socks = match socks_res {
+            .Ok(p) => p
+            .Err(e) => {
+                emit_event(tx, .Log { msg: "Error: ${e.message}" })
+                emit_event(tx, .Status { state: .Disconnected, label: "Error: ${e.message}" })
+                emitted_disconnected = true
+                break
+            }
+        }
+        let http_res: Result<u16, PortError> = try {
+            .Ok(pick_free_port(cfg.http_port, .Some(active_socks))?)
+        } catch {
+            e => .Err(e)
+        }
+        let active_http = match http_res {
+            .Ok(p) => p
+            .Err(e) => {
+                emit_event(tx, .Log { msg: "Error: ${e.message}" })
+                emit_event(tx, .Status { state: .Disconnected, label: "Error: ${e.message}" })
+                emitted_disconnected = true
+                break
+            }
+        }
+
+        if active_socks != cfg.socks_port {
+            emit_event(tx, .Log { msg: "Port ${cfg.socks_port} is in use by another app; using $active_socks instead." })
+        }
+        if active_http != cfg.http_port {
+            emit_event(tx, .Log { msg: "Port ${cfg.http_port} is in use by another app; using $active_http instead." })
+        }
+
+        shared.with() { st =>
+            st.active_socks_port.store(active_socks.to_u64(), .Release)
+            st.active_http_port.store(active_http.to_u64(), .Release)
+        }
+        emit_event(tx, .Ports { socks_port: active_socks, http_port: active_http })
+        emit_event(tx, .Status { state: .Connecting, label: "Connecting to $host:$port..." })
+        emit_event(tx, .Log { msg: "Starting SSH tunnel to $username@$host:$port ..." })
+
+        let .Some(ssh_exe) = ssh_exe_opt else {
+            let msg = "Windows OpenSSH (ssh.exe) was not found."
+            emit_event(tx, .Log { msg: "Error: $msg" })
+            emit_event(tx, .Status { state: .Disconnected, label: "Error: $msg" })
+            emitted_disconnected = true
+            break
+        }
+
+        let cmd = std.sys.command(ssh_exe)
+        for a in build_ssh_args(cfg, active_socks) {
+            std.sys.arg(mut cmd, a)
+        }
+        cmd.env = .Some(clone_env_with_password(base_env, password))
+        cmd.stdout = .Null
+        cmd.stderr = .Capture
+
+        let spawn_opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(std.sys.spawn_io(cmd, spawn_opts)?)
+        } catch {
+            e => .Err(e)
+        }
+        let ch: std.sys.IoChild = match child_res {
+            .Ok(c) => move c
+            .Err(e) => {
+                emit_event(tx, .Log { msg: "Error: failed to spawn ssh.exe (${e.path})" })
+                emit_event(tx, .Status { state: .Disconnected, label: "Error: ssh spawn failed" })
+                emitted_disconnected = true
+                break
+            }
+        }
+        let err_acc = std.bytes.Bytes.new()
+        let last_lines: Vec<str> = []
+        let acct = AccountInfo {}
+
+        // Wait up to 20s for SOCKS5 port to open while streaming stderr incrementally.
+        let deadline_ns = std.perf.now_ns() + 20_000_000_000u64
+        let ready = false
+        let exit_code_opt: Option<std.sys.Exit> = .None
+
+        while std.perf.now_ns() < deadline_ns && !shared.with({ st => st.stop_requested.load(.Acquire) }) {
+            let _ = try { ch.read_stderr_within(mut err_acc, 100_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            drain_stderr_lines(mut err_acc, mut last_lines, mut acct, verbose, tx)
+            let waited = try { ch.try_wait()? } catch { std.sys.IoError { .. } => .None }
+            if waited is .Some(ec) {
+                exit_code_opt = .Some(ec)
+                break
+            }
+            if is_port_open(active_socks, 350u64) {
+                if wait_stop_or_sleep(shared, stop_ch, 150u64) {
+                    break
+                }
+                let waited2 = try { ch.try_wait()? } catch { std.sys.IoError { .. } => .None }
+                if waited2 is .None {
+                    ready = true
+                } else {
+                    exit_code_opt = waited2
+                }
+                break
+            }
+            if wait_stop_or_sleep(shared, stop_ch, 150u64) {
+                break
+            }
+        }
+
+        if shared.with({ st => st.stop_requested.load(.Acquire) }) {
+            std.sys.IoChild.abort(move ch)
+            restore_proxy_if_active(win_proxy, tx)
+            break
+        }
+
+        if !ready {
+            let _ = try { ch.read_stderr_within(mut err_acc, 200_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            drain_stderr_lines(mut err_acc, mut last_lines, mut acct, verbose, tx)
+            flush_remaining_stderr(mut err_acc, mut last_lines, mut acct, verbose, tx)
+            let detail = if !last_lines.is_empty() {
+                last_lines[last_lines.len() - 1u64].clone()
+            } else {
+                match exit_code_opt {
+                    .Some(.Code { code }) => "exit code ${code.to_u64()}"
+                    .Some(.Signal { number }) => "signal ${number.to_u64()}"
+                    _ => "timeout waiting for SOCKS5 port"
+                }
+            }
+            emit_event(tx, .Log { msg: "Tunnel failed: $detail" })
+            std.sys.IoChild.abort(move ch)
+
+            if is_auth_failure(last_lines) || !cfg.auto_reconnect {
+                emit_event(tx, .Status { state: .Disconnected, label: "Failed: $detail" })
+                emitted_disconnected = true
+                break
+            }
+            emit_event(tx, .Status { state: .Connecting, label: "Reconnecting in 3s..." })
+            let _ = wait_stop_or_sleep(shared, stop_ch, 3_000u64)
+            continue
+        }
+
+        // Run local HTTP -> SOCKS5 proxy reactor inside structured `scope { ... }` so exit always joins cleanly.
+        let last_exit: Option<std.sys.Exit> = .None
+        let proxy_failed_msg: Option<str> = .None
+        let proxy_stop = std.sync.Shared.new_atomic<bool>(false)
+        let waker_slot = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+        let ready_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+        let ps_w = proxy_stop.share()
+        let ws_w = waker_slot.share()
+        let rt_w = ready_ch.sink()
+        scope {
+            let proxy_task = fork {
+                run_proxy_reactor(active_http, active_socks, ps_w, rt_w, ws_w)
+            }
+
+            let wait_res = ready_ch.recv_timeout(5_000_000_000u64)
+            let proxy_ok = match wait_res {
+                .Ok(.Ok(())) => true
+                .Ok(.Err(msg)) => { proxy_failed_msg = .Some(msg); false }
+                .Err(_) => { proxy_failed_msg = .Some("Local HTTP proxy failed to start in time."); false }
+            }
+
+            if proxy_ok {
+                emit_event(tx, .Log { msg: "SOCKS5 ready on 127.0.0.1:$active_socks" })
+                emit_event(tx, .Log { msg: "HTTP/HTTPS proxy ready on 127.0.0.1:$active_http" })
+
+                if cfg.set_system_proxy {
+                    let en_res: Result<(), WinError> = try {
+                        win_proxy.enable(active_http)?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match en_res {
+                        .Ok(()) => emit_event(tx, .Log { msg: "Windows system proxy enabled -> 127.0.0.1:$active_http" })
+                        .Err(e) => emit_event(tx, .Log { msg: "Warning: could not set system proxy: ${e.message}" })
+                    }
+                }
+
+                shared.with() { st => st.connected.store(true, .Release) }
+                emit_event(tx, .Status { state: .Connected, label: "Connected" })
+
+                // Monitor ssh.exe until disconnect or exit while streaming stderr.
+                while !shared.with({ st => st.stop_requested.load(.Acquire) }) {
+                    let _ = try { ch.read_stderr_within(mut err_acc, 200_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    drain_stderr_lines(mut err_acc, mut last_lines, mut acct, verbose, tx)
+                    let waited = try { ch.try_wait()? } catch { std.sys.IoError { .. } => .None }
+                    if waited is .Some(ec) {
+                        last_exit = .Some(ec)
+                        break
+                    }
+                    if wait_stop_or_sleep(shared, stop_ch, 200u64) {
+                        break
+                    }
+                }
+            }
+
+            signal_proxy_stop(proxy_stop, waker_slot)
+            let _ = std.tasks.Task.join_ok(move proxy_task)
+        }
+        std.sync.Sink.release(move rt_w)
+        std.sync.Shared.release_atomic(move ps_w)
+        std.sync.Shared.release_mutex_with(move ws_w) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        std.sync.Channel.release(move ready_ch)
+        std.sync.Shared.release_atomic(move proxy_stop)
+        std.sync.Shared.release_mutex_with(move waker_slot) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+
+        flush_remaining_stderr(mut err_acc, mut last_lines, mut acct, verbose, tx)
+        shared.with() { st => st.connected.store(false, .Release) }
+        std.sys.IoChild.abort(move ch)
+        restore_proxy_if_active(win_proxy, tx)
+
+        if proxy_failed_msg is .Some(pmsg) {
+            emit_event(tx, .Log { msg: "Failed to start local HTTP proxy: $pmsg" })
+            emit_event(tx, .Status { state: .Disconnected, label: "HTTP proxy error: $pmsg" })
+            emitted_disconnected = true
+            break
+        }
+
+        if shared.with({ st => st.stop_requested.load(.Acquire) }) {
+            break
+        }
+
+        let rc_text = match last_exit {
+            .Some(.Code { code }) => "${code.to_u64()}"
+            .Some(.Signal { number }) => "signal ${number.to_u64()}"
+            _ => "unknown"
+        }
+        emit_event(tx, .Log { msg: "SSH process exited (code $rc_text)." })
+
+        if !cfg.auto_reconnect {
+            emit_event(tx, .Status { state: .Disconnected, label: "Disconnected (code $rc_text)" })
+            emitted_disconnected = true
+            break
+        }
+        emit_event(tx, .Status { state: .Connecting, label: "Connection lost. Reconnecting in 3s..." })
+        emit_event(tx, .Log { msg: "Reconnecting in 3 seconds..." })
+        let _ = wait_stop_or_sleep(shared, stop_ch, 3_000u64)
+    }
+
+    let stopped_by_user = shared.with({ st => st.stop_requested.load(.Acquire) })
+    if !emitted_disconnected {
+        if stopped_by_user {
+            emit_event(tx, .Log { msg: "Disconnected." })
+        }
+        emit_event(tx, .Status { state: .Disconnected, label: "Disconnected" })
+    }
+}

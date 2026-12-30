@@ -1,0 +1,380 @@
+/// Typed Win32 OS FFI boundary and testable Blood services for operations not in `std`:
+/// HKCU Registry access, WinINet proxy refresh, WinHTTP GET via local proxy (OS Schannel TLS),
+/// local wall-clock HH:MM:SS, IDNA Punycode conversion, raw stdout askpass write, and fixed window lock.
+namespace core
+
+/// Raw C bindings to `core/native/win_platform.c`. Every function is stateless and thread-safe.
+pub shareable extern service WinPlatformSys {
+    fn reg_query_dword(
+        subkey: [u8],
+        name: [u8],
+        mut out_val: u32,
+        mut out_exists: u32,
+    ) -> i32 = "vpn_reg_query_dword"
+
+    fn reg_query_sz(
+        subkey: [u8],
+        name: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_type: u32,
+        mut out_exists: u32,
+    ) -> i32 = "vpn_reg_query_sz"
+
+    fn reg_set_dword(subkey: [u8], name: [u8], val: u32) -> i32 = "vpn_reg_set_dword"
+
+    fn reg_set_sz(
+        subkey: [u8],
+        name: [u8],
+        reg_type: u32,
+        val: [u8],
+    ) -> i32 = "vpn_reg_set_sz"
+
+    fn reg_delete_value(subkey: [u8], name: [u8]) -> i32 = "vpn_reg_delete_value"
+
+    fn notify_proxy_change() -> i32 = "vpn_notify_proxy_change"
+
+    fn winhttp_get_via_proxy(
+        proxy_hp: [u8],
+        url: [u8],
+        user_agent: [u8],
+        timeout_ms: u32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_status: u32,
+    ) -> i32 = "vpn_winhttp_get_via_proxy"
+
+    fn local_hms(mut out_h: u32, mut out_m: u32, mut out_s: u32) = "vpn_local_hms"
+
+    fn local_datetime(
+        mut out_y: u32,
+        mut out_mo: u32,
+        mut out_d: u32,
+        mut out_h: u32,
+        mut out_mi: u32,
+        mut out_s: u32,
+    ) = "vpn_local_datetime"
+
+    fn open_folder(path: [u8]) -> i32 = "vpn_open_folder"
+
+    fn idn_to_ascii(
+        input: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "vpn_idn_to_ascii"
+
+    fn write_stdout_raw(buf: [u8]) -> i32 = "vpn_write_stdout_raw"
+
+    fn lock_window_fixed(title: [u8]) -> i32 = "vpn_lock_window_fixed"
+}
+
+/// Error returned by Windows Registry operations.
+@derive(Eq, Show)
+pub struct WinError {
+    pub code: i32
+    pub message: str
+}
+
+/// Windows Registry HKCU value snapshot for a single string entry.
+@derive(Eq, Show)
+pub struct RegSzValue {
+    pub exists: bool
+    pub value: str
+    pub reg_type: u32
+}
+
+/// Windows Registry HKCU value snapshot for a single DWORD entry.
+@derive(Eq, Show, Copy)
+pub struct RegDwordValue {
+    pub exists: bool
+    pub value: u32
+}
+
+/// Abstract HKCU registry + WinINet notification service so proxy backup/restore tests run
+/// in memory with zero live registry mutation.
+pub shareable service WinRegistry default WinRegistry.Live {
+    fn query_dword(subkey: str, name: str) -> RegDwordValue fails { WinError }
+    fn query_sz(subkey: str, name: str) -> RegSzValue fails { WinError }
+    fn set_dword(subkey: str, name: str, val: u32) fails { WinError }
+    fn set_sz(subkey: str, name: str, reg_type: u32, val: str) fails { WinError }
+    fn delete_value(subkey: str, name: str) fails { WinError }
+    fn notify_proxy_change()
+}
+
+pub layer WinRegistry.Live: WinRegistry needs { WinPlatformSys } {
+    fn query_dword(subkey: str, name: str) -> RegDwordValue fails { WinError } {
+        let val: u32 = 0u32
+        let exists: u32 = 0u32
+        let sk = std.bytes.of_str(subkey)
+        let nm = std.bytes.of_str(name)
+        let rc = WinPlatformSys.reg_query_dword(sk, nm, mut val, mut exists)
+        if rc != 0i32 {
+            fail WinError { code: rc, message: "RegQueryValueExW($name) failed (code $rc)" }
+        }
+        RegDwordValue { exists: exists != 0u32, value: val }
+    }
+
+    fn query_sz(subkey: str, name: str) -> RegSzValue fails { WinError } {
+        let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+        out_buf.resize(16384u64, 0u8)
+        let out_len: u64 = 0u64
+        let out_type: u32 = 0u32
+        let exists: u32 = 0u32
+        let sk = std.bytes.of_str(subkey)
+        let nm = std.bytes.of_str(name)
+        let rc = {
+            let dst = out_buf.slice_mut(0u64, 16384u64)
+            WinPlatformSys.reg_query_sz(
+                sk, nm, mut dst, mut out_len, mut out_type, mut exists
+            )
+        }
+        if rc != 0i32 {
+            fail WinError { code: rc, message: "RegQueryValueExW($name) failed (code $rc)" }
+        }
+        if exists == 0u32 {
+            return RegSzValue { exists: false, value: "", reg_type: 0u32 }
+        }
+        let view = out_buf.view_of()
+        let text = std.text.from_utf8_lossy(view[0..out_len])
+        RegSzValue { exists: true, value: text, reg_type: out_type }
+    }
+
+    fn set_dword(subkey: str, name: str, val: u32) fails { WinError } {
+        let sk = std.bytes.of_str(subkey)
+        let nm = std.bytes.of_str(name)
+        let rc = WinPlatformSys.reg_set_dword(sk, nm, val)
+        if rc != 0i32 {
+            fail WinError { code: rc, message: "RegSetValueExW($name) failed (code $rc)" }
+        }
+    }
+
+    fn set_sz(subkey: str, name: str, reg_type: u32, val: str) fails { WinError } {
+        let sk = std.bytes.of_str(subkey)
+        let nm = std.bytes.of_str(name)
+        let vb = std.bytes.of_str(val)
+        let rc = WinPlatformSys.reg_set_sz(sk, nm, reg_type, vb)
+        if rc != 0i32 {
+            fail WinError { code: rc, message: "RegSetValueExW($name) failed (code $rc)" }
+        }
+    }
+
+    fn delete_value(subkey: str, name: str) fails { WinError } {
+        let sk = std.bytes.of_str(subkey)
+        let nm = std.bytes.of_str(name)
+        let rc = WinPlatformSys.reg_delete_value(sk, nm)
+        if rc != 0i32 {
+            fail WinError { code: rc, message: "RegDeleteValueW($name) failed (code $rc)" }
+        }
+    }
+
+    fn notify_proxy_change() {
+        let _ = WinPlatformSys.notify_proxy_change()
+    }
+}
+
+/// Abstract HTTP/HTTPS GET client routed through an explicit local HTTP proxy.
+pub shareable service ProxyHttpClient default ProxyHttpClient.Live {
+    fn get_via_proxy(http_port: u16, url: str, user_agent: str, timeout_ms: u32) -> (u32, str) fails { WinError }
+}
+
+/// Decode common Win32 / WinHTTP error codes (negated) into readable labels.
+pub fn winhttp_error_label(code: i32) -> str {
+    match code {
+        -87i32 => "ERROR_INVALID_PARAMETER"
+        -12002i32 => "ERROR_WINHTTP_TIMEOUT"
+        -12005i32 => "ERROR_WINHTTP_INVALID_URL"
+        -12007i32 => "ERROR_WINHTTP_NAME_NOT_RESOLVED"
+        -12015i32 => "ERROR_WINHTTP_LOGIN_FAILURE"
+        -12019i32 => "ERROR_WINHTTP_INCORRECT_HANDLE_STATE"
+        -12029i32 => "ERROR_WINHTTP_CANNOT_CONNECT"
+        -12030i32 => "ERROR_WINHTTP_CONNECTION_ERROR"
+        -12031i32 => "ERROR_WINHTTP_CONNECTION_RESET"
+        -12037i32 => "ERROR_WINHTTP_SECURE_CERT_DATE_INVALID"
+        -12038i32 => "ERROR_WINHTTP_SECURE_CERT_CN_INVALID"
+        -12045i32 => "ERROR_WINHTTP_SECURE_INVALID_CA"
+        -12152i32 => "ERROR_WINHTTP_INVALID_SERVER_RESPONSE"
+        -12175i32 => "ERROR_WINHTTP_SECURE_FAILURE"
+        _ => "WINHTTP_ERROR"
+    }
+}
+
+pub layer ProxyHttpClient.Live: ProxyHttpClient needs { WinPlatformSys } {
+    fn get_via_proxy(http_port: u16, url: str, user_agent: str, timeout_ms: u32) -> (u32, str) fails { WinError } {
+        let proxy_hp = "127.0.0.1:$http_port"
+        let out_buf = std.bytes.Bytes.with_capacity(65536u64)
+        out_buf.resize(65536u64, 0u8)
+        let out_len: u64 = 0u64
+        let out_status: u32 = 0u32
+        let pb = std.bytes.of_str(proxy_hp)
+        let ub = std.bytes.of_str(url)
+        let uab = std.bytes.of_str(user_agent)
+        let rc = {
+            let dst = out_buf.slice_mut(0u64, 65536u64)
+            WinPlatformSys.winhttp_get_via_proxy(
+                pb,
+                ub,
+                uab,
+                timeout_ms,
+                mut dst,
+                mut out_len,
+                mut out_status,
+            )
+        }
+        if rc != 0i32 {
+            let lbl = winhttp_error_label(rc)
+            fail WinError { code: rc, message: "WinHTTP GET $url failed ($lbl, code $rc)" }
+        }
+        let view = out_buf.view_of()
+        let body = std.text.from_utf8_lossy(view[0..out_len])
+        (out_status, body)
+    }
+}
+
+/// Local wall-clock date/time provider for log timestamps and dated log filenames.
+pub shareable service LocalClock default LocalClock.Live {
+    fn hms() -> (u32, u32, u32)
+    fn ymd_hms() -> (u32, u32, u32, u32, u32, u32)
+}
+
+pub layer LocalClock.Live: LocalClock needs { WinPlatformSys } {
+    fn hms() -> (u32, u32, u32) {
+        let h: u32 = 0u32
+        let m: u32 = 0u32
+        let s: u32 = 0u32
+        WinPlatformSys.local_hms(mut h, mut m, mut s)
+        (h, m, s)
+    }
+
+    fn ymd_hms() -> (u32, u32, u32, u32, u32, u32) {
+        let y: u32 = 0u32
+        let mo: u32 = 0u32
+        let d: u32 = 0u32
+        let h: u32 = 0u32
+        let mi: u32 = 0u32
+        let s: u32 = 0u32
+        WinPlatformSys.local_datetime(mut y, mut mo, mut d, mut h, mut mi, mut s)
+        (y, mo, d, h, mi, s)
+    }
+}
+
+priv fn push_four_digits(mut out: str, n: u32) {
+    if n < 10u32 { out.push("000") }
+    else if n < 100u32 { out.push("00") }
+    else if n < 1000u32 { out.push("0") }
+    std.text.push_u64(mut out, n.to_u64())
+}
+
+priv fn push_two_digits(mut out: str, n: u32) {
+    if n < 10u32 { out.push("0") }
+    std.text.push_u64(mut out, n.to_u64())
+}
+
+/// Formats the current local time as `HH:MM:SS`.
+pub fn format_local_hms() -> str needs { LocalClock } {
+    let (h, m, s) = LocalClock.hms()
+    let out: str = ""
+    std.text.reserve(mut out, 8u64)
+    push_two_digits(mut out, h)
+    out.push(":")
+    push_two_digits(mut out, m)
+    out.push(":")
+    push_two_digits(mut out, s)
+    out
+}
+
+/// Formats the current local date and time as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_local_datetime() -> str needs { LocalClock } {
+    let (y, mo, d, h, mi, s) = LocalClock.ymd_hms()
+    let out: str = ""
+    std.text.reserve(mut out, 19u64)
+    push_four_digits(mut out, y)
+    out.push("-")
+    push_two_digits(mut out, mo)
+    out.push("-")
+    push_two_digits(mut out, d)
+    out.push(" ")
+    push_two_digits(mut out, h)
+    out.push(":")
+    push_two_digits(mut out, mi)
+    out.push(":")
+    push_two_digits(mut out, s)
+    out
+}
+
+/// Formats the current local date and time as `YYYY-MM-DD_HH-MM-SS` for filenames.
+pub fn format_local_file_stamp() -> str needs { LocalClock } {
+    let (y, mo, d, h, mi, s) = LocalClock.ymd_hms()
+    let out: str = ""
+    std.text.reserve(mut out, 19u64)
+    push_four_digits(mut out, y)
+    out.push("-")
+    push_two_digits(mut out, mo)
+    out.push("-")
+    push_two_digits(mut out, d)
+    out.push("_")
+    push_two_digits(mut out, h)
+    out.push("-")
+    push_two_digits(mut out, mi)
+    out.push("-")
+    push_two_digits(mut out, s)
+    out
+}
+
+/// IDNA Punycode encoder for SOCKS5 ATYP=0x03 domain names.
+pub shareable service IdnaCodec default IdnaCodec.Live {
+    fn to_ascii(host: str) -> str fails { WinError }
+}
+
+pub layer IdnaCodec.Live: IdnaCodec needs { WinPlatformSys } {
+    fn to_ascii(host: str) -> str fails { WinError } {
+        // Fast path: pure printable ASCII needs no OS call.
+        let all_ascii = for i in 0..host.len() {
+            if host.byte(i) >= 128u8 { break false }
+        } else {
+            true
+        }
+        if all_ascii {
+            return host.clone()
+        }
+        let out_buf = std.bytes.Bytes.with_capacity(512u64)
+        out_buf.resize(512u64, 0u8)
+        let out_len: u64 = 0u64
+        let hb = std.bytes.of_str(host)
+        let rc = {
+            let dst = out_buf.slice_mut(0u64, 512u64)
+            WinPlatformSys.idn_to_ascii(hb, mut dst, mut out_len)
+        }
+        if rc != 0i32 {
+            fail WinError { code: rc, message: "IdnToAscii failed for '$host' (code $rc)" }
+        }
+        let view = out_buf.view_of()
+        std.text.from_utf8_lossy(view[0..out_len])
+    }
+}
+
+/// Writes `SSH_VPN_PASS` directly to stdout without a trailing newline when `SSH_VPN_ASKPASS_MODE == "1"`.
+/// Returns `true` if askpass mode was handled and the process should exit immediately.
+pub fn maybe_handle_askpass() -> bool needs { std.sys.Env, WinPlatformSys } {
+    let mode = std.sys.Env.var("SSH_VPN_ASKPASS_MODE") ?? ""
+    if mode != "1" {
+        return false
+    }
+    let pw = std.sys.Env.var("SSH_VPN_PASS") ?? ""
+    let pb = std.bytes.of_str(pw)
+    let _ = WinPlatformSys.write_stdout_raw(pb)
+    true
+}
+
+/// Locks the application's window matching `title` to non-resizable (removes WS_THICKFRAME | WS_MAXIMIZEBOX).
+pub fn lock_window_fixed(title: str) -> bool needs { WinPlatformSys } {
+    let tb = std.bytes.of_str(title)
+    let rc = WinPlatformSys.lock_window_fixed(tb)
+    rc == 0i32
+}
+
+/// Opens a directory in Windows Explorer.
+pub fn open_folder(path: str) -> bool needs { WinPlatformSys } {
+    let pb = std.bytes.of_str(path)
+    let rc = WinPlatformSys.open_folder(pb)
+    rc == 0i32
+}

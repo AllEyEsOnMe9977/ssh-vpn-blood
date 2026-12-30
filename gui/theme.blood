@@ -1,0 +1,46 @@
+/// Exact dark-slate color palette and typography tokens matching `ssh_vpn.py:1070-1080`.
+namespace gui
+
+pub const BG_HEX: u32 = 0x0f172au32
+pub const CARD_HEX: u32 = 0x1e293bu32
+pub const BORDER_HEX: u32 = 0x334155u32
+pub const TEXT_HEX: u32 = 0xf8fafcu32
+pub const MUTED_HEX: u32 = 0x94a3b8u32
+pub const ACCENT_HEX: u32 = 0x3b82f6u32
+pub const ACCENT_HOVER_HEX: u32 = 0x2563ebu32
+pub const GREEN_HEX: u32 = 0x22c55eu32
+pub const AMBER_HEX: u32 = 0xf59e0bu32
+pub const AMBER_HOVER_HEX: u32 = 0xd97706u32
+pub const RED_HEX: u32 = 0xef4444u32
+pub const RED_HOVER_HEX: u32 = 0xdc2626u32
+pub const INPUT_BG_HEX: u32 = 0x0b1220u32
+pub const LOG_TEXT_HEX: u32 = 0xcbd5e1u32
+pub const BTN_SEC_HOVER_HEX: u32 = 0x475569u32
+
+pub fn col_bg() -> ui.Color { ui.Color.from_rgb(BG_HEX, 1.0) }
+pub fn col_card() -> ui.Color { ui.Color.from_rgb(CARD_HEX, 1.0) }
+pub fn col_border() -> ui.Color { ui.Color.from_rgb(BORDER_HEX, 1.0) }
+pub fn col_text() -> ui.Color { ui.Color.from_rgb(TEXT_HEX, 1.0) }
+pub fn col_muted() -> ui.Color { ui.Color.from_rgb(MUTED_HEX, 1.0) }
+pub fn col_accent() -> ui.Color { ui.Color.from_rgb(ACCENT_HEX, 1.0) }
+pub fn col_accent_hover() -> ui.Color { ui.Color.from_rgb(ACCENT_HOVER_HEX, 1.0) }
+pub fn col_green() -> ui.Color { ui.Color.from_rgb(GREEN_HEX, 1.0) }
+pub fn col_amber() -> ui.Color { ui.Color.from_rgb(AMBER_HEX, 1.0) }
+pub fn col_amber_hover() -> ui.Color { ui.Color.from_rgb(AMBER_HOVER_HEX, 1.0) }
+pub fn col_red() -> ui.Color { ui.Color.from_rgb(RED_HEX, 1.0) }
+pub fn col_red_hover() -> ui.Color { ui.Color.from_rgb(RED_HOVER_HEX, 1.0) }
+pub fn col_input_bg() -> ui.Color { ui.Color.from_rgb(INPUT_BG_HEX, 1.0) }
+pub fn col_log_text() -> ui.Color { ui.Color.from_rgb(LOG_TEXT_HEX, 1.0) }
+pub fn col_btn_sec_hover() -> ui.Color { ui.Color.from_rgb(BTN_SEC_HOVER_HEX, 1.0) }
+
+pub fn font_title() -> ui.Font { ui.Font.sized(18.0, ui.FACE_BOLD) }
+pub fn font_status() -> ui.Font { ui.Font.sized(12.0, ui.FACE_BOLD) }
+pub fn font_label() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
+pub fn font_input() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+pub fn font_checkbox() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+pub fn font_btn_lg() -> ui.Font { ui.Font.sized(13.0, ui.FACE_BOLD) }
+pub fn font_btn_md() -> ui.Font { ui.Font.sized(12.0, ui.FACE_BOLD) }
+pub fn font_btn_sm() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
+pub fn font_ip() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+pub fn font_account() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
+pub fn font_mono() -> ui.Font { ui.Font.sized(10.5, ui.FACE_MONO) }

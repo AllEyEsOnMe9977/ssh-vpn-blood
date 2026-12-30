@@ -1,0 +1,138 @@
+/// Unit and headless `ui.FakeShell` tests for the Minimal SSH VPN Blood GUI.
+namespace gui
+
+test "password mask_bullets and apply_masked_edit handle all common edits" {
+    assert mask_bullets("") == ""
+    assert mask_bullets("abc123") == "••••••"
+    assert mask_bullets("ab!") == "•••"
+
+    // Append at end
+    assert apply_masked_edit("secret", "••••••X") == "secretX"
+    // Backspace last char
+    assert apply_masked_edit("secret", "•••••") == "secre"
+    // Insert in middle
+    assert apply_masked_edit("abcd", "••Z••") == "abZcd"
+    // Select-all replace (paste)
+    assert apply_masked_edit("oldpass", "NewP@ss 1") == "NewP@ss 1"
+    // Clear completely
+    assert apply_masked_edit("secret", "") == ""
+    // Delete from start
+    assert apply_masked_edit("hello", "•••") == "hel"
+}
+
+test "truncate_status caps at 36 Unicode scalars" {
+    assert truncate_status("Connected") == "Connected"
+    let long = "1234567890123456789012345678901234567890"
+    assert truncate_status(long).len() == 36u64
+}
+
+test "app_draw renders headless via FakeShell and app_on handles full VPN state machine" {
+    let cfg = core.Config {
+        host: "https://vpn.example.com/path"
+        port: 7085u16
+        username: "UserCase"
+        password: "Pass Word"
+        socks_port: 10908u16
+        http_port: 10909u16
+        set_system_proxy: true
+        auto_reconnect: true
+    }
+    let s = AppState.from_config(cfg)
+    assert format_endpoint_line(s) == "SOCKS5: 127.0.0.1:10908  |  HTTP: 127.0.0.1:10909"
+
+    // Headless render with FakeShell + OutlineText
+    let scene = ui.Scene.open<AppMsg>(128u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+
+    // Toggle password visibility
+    let c1 = ui.Cmds.new<AppMsg>()
+    app_on(mut s, .ToggleShowPass, mut c1, "12:00:00")
+    assert s.show_pass == true
+    app_on(mut s, .ToggleShowPass, mut c1, "12:00:01")
+    assert s.show_pass == false
+
+    // Masked typing appends cleanly
+    app_on(mut s, .PassChanged { text: "•••••••••!" }, mut c1, "12:00:02")
+    assert s.password == "Pass Word!"
+
+    // Invalid port logs error and emits no action
+    app_on(mut s, .PortChanged { text: "99999" }, mut c1, "12:00:03")
+    app_on(mut s, .ClickConnect, mut c1, "12:00:04")
+    assert s.drain_actions().is_empty()
+    assert s.logs.len() == 1u64
+    assert s.logs[0u64].contains("Invalid config:")
+
+    // Fix port -> ClickConnect sanitizes host and queues SaveAndConnect
+    app_on(mut s, .PortChanged { text: "7085" }, mut c1, "12:00:05")
+    app_on(mut s, .ClickConnect, mut c1, "12:00:06")
+    assert s.host == "vpn.example.com"
+    let acts = s.drain_actions()
+    assert acts.len() == 1u64
+    assert acts[0u64] is .SaveAndConnect { .. }
+
+    // Ports + Connected status updates endpoint line and auto-queues TestIp
+    apply_ui_event(mut s, .Ports { socks_port: 10910u16, http_port: 10911u16 }, "12:00:07")
+    assert format_endpoint_line(s) == "SOCKS5: 127.0.0.1:10910  |  HTTP: 127.0.0.1:10911"
+    apply_ui_event(mut s, .Status { state: .Connected, label: "Connected" }, "12:00:08")
+    assert s.ip_status == .Checking
+    let ip_acts = s.drain_actions()
+    assert ip_acts.len() == 1u64
+    assert ip_acts[0u64] == .TestIp { http_port: 10911u16 }
+
+    // IpResult, Account, IpError
+    apply_ui_event(mut s, .IpResult { value: "203.0.113.7 (Finland)" }, "12:00:09")
+    assert s.ip_status == .Ok { value: "203.0.113.7 (Finland)" }
+    apply_ui_event(mut s, .Account { summary: "5.0 / 50 GB • 20 days left" }, "12:00:10")
+    assert s.account_summary == "5.0 / 50 GB • 20 days left"
+    apply_ui_event(mut s, .IpError { msg: "timeout" }, "12:00:11")
+    assert s.ip_status == .Failed
+
+    // ClickConnect while connected queues Disconnect, disables button, and shows Disconnecting...
+    app_on(mut s, .ClickConnect, mut c1, "12:00:12")
+    assert s.disconnecting == true
+    assert s.status_label == "Disconnecting..."
+    let d_acts = s.drain_actions()
+    assert d_acts.len() == 1u64
+    assert d_acts[0u64] == .Disconnect
+
+    // Disconnected status + EnableConnect resets UI cleanly
+    apply_ui_event(mut s, .Status { state: .Disconnected, label: "Disconnected" }, "12:00:13")
+    apply_ui_event(mut s, .EnableConnect, "12:00:13")
+    assert s.tunnel_state == .Disconnected
+    assert s.status_label == "Disconnected"
+    assert s.disconnecting == false
+    assert s.ip_status == .Dash
+    assert s.account_summary == ""
+    assert s.active_socks is .None
+    assert s.active_http is .None
+
+    // Stale in-flight IP results arriving while Disconnected are ignored
+    apply_ui_event(mut s, .IpResult { value: "198.51.100.99" }, "12:00:13")
+    assert s.ip_status == .Dash
+    apply_ui_event(mut s, .IpError { msg: "late error" }, "12:00:13")
+    assert s.ip_status == .Dash
+
+    // Logs button emits OpenLogs
+    app_on(mut s, .ClickOpenLogs, mut c1, "12:00:14")
+    let log_acts = s.drain_actions()
+    assert log_acts.len() == 1u64
+    assert log_acts[0u64] == .OpenLogs
+
+    // Re-connecting a 2nd time works cleanly
+    app_on(mut s, .ClickConnect, mut c1, "12:00:15")
+    let reconn_acts = s.drain_actions()
+    assert reconn_acts.len() == 1u64
+    assert reconn_acts[0u64] is .SaveAndConnect { .. }
+
+    // RequestClose emits QuitClean and cmds.quit()
+    let c_close = ui.Cmds.new<AppMsg>()
+    app_on(mut s, .RequestClose, mut c_close, "12:00:16")
+    let close_acts = s.drain_actions()
+    assert close_acts.len() == 1u64
+    assert close_acts[0u64] == .QuitClean
+    assert !c_close.is_empty()
+
+    // Re-render updated scene headlessly after state transitions
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+}

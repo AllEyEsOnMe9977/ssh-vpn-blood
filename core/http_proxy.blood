@@ -1,0 +1,744 @@
+/// Pure-Blood non-blocking HTTP/HTTPS -> SOCKS5 local proxy reactor over `std.sys.Poll` (`WSAPoll`).
+/// Supports `CONNECT` tunneling, plain HTTP forwarding (with Header normalization), loopback bypass,
+/// non-routable probe rejection, remote DNS via SOCKS5 `ATYP=0x03`, backpressure, and 5s half-close drain.
+namespace core
+
+priv const LISTENER_TOKEN_RAW: u64 = 1u64
+priv const PROXY_WAKE_TOKEN_RAW: u64 = 2u64
+priv const CONN_TOKEN_BASE: u64 = 16u64
+priv const MAX_HEAD_BYTES: u64 = 262_144u64
+priv const RELAY_BUF_CAP: u64 = 65_536u64
+priv const READ_CHUNK_BYTES: u64 = 65_536u64
+priv const HEAD_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const DIAL_LOOPBACK_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const DIAL_SOCKS_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const SOCKS_GREET_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const SOCKS_CONNECT_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const HALF_CLOSE_DRAIN_NS: u64 = 5_000_000_000u64
+priv const POLL_IDLE_SLICE_NS: u64 = 100_000_000u64
+
+@derive(Copy, Eq)
+priv enum ConnStage {
+    ReadingHead
+    SendingError
+    DialingUpstream
+    SocksGreetWrite
+    SocksGreetRead
+    SocksConnectWrite
+    SocksConnectRead
+    SendingConnectOk
+    Relaying
+    Closed
+}
+
+priv struct ProxyConn {
+    id: u64
+    stage: ConnStage = .ReadingHead
+    is_connect: bool = false
+    is_loopback: bool = false
+    dest_host: str = ""
+    dest_port: u16 = 0u16
+    client: Option<std.os.Fd> = .None
+    upstream: Option<std.os.Fd> = .None
+    c_reg: bool = false
+    u_reg: bool = false
+    c_interest: std.sys.Interest = std.sys.Interest.empty()
+    u_interest: std.sys.Interest = std.sys.Interest.empty()
+    c2u: std.bytes.Bytes = std.bytes.Bytes.new()
+    u2c: std.bytes.Bytes = std.bytes.Bytes.new()
+    head_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctrl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    c_eof_in: bool = false
+    u_eof_in: bool = false
+    c_shut_out: bool = false
+    u_shut_out: bool = false
+    deadline_ns: u64 = 0u64
+    drain_deadline_ns: u64 = 0u64
+}
+
+priv fn token_for_client(conn_id: u64) -> std.sys.Token {
+    std.sys.Token { raw: CONN_TOKEN_BASE + (conn_id * 2u64) }
+}
+
+priv fn token_for_upstream(conn_id: u64) -> std.sys.Token {
+    std.sys.Token { raw: CONN_TOKEN_BASE + (conn_id * 2u64) + 1u64 }
+}
+
+priv fn is_would_block(e: std.sys.IoError) -> bool {
+    e.kind is .WouldBlock
+}
+
+priv fn interest_rw(r: bool, w: bool) -> std.sys.Interest {
+    let it = std.sys.Interest.empty()
+    if r { it = it.with(.Readable) }
+    if w { it = it.with(.Writable) }
+    it
+}
+
+priv fn sync_fd_interest(
+    mut poller: std.sys.Poller,
+    fd_opt: Option<std.os.Fd>,
+    is_reg: bool,
+    cur: std.sys.Interest,
+    tok: std.sys.Token,
+    want: std.sys.Interest,
+) -> (bool, std.sys.Interest) needs { std.sys.Poll } {
+    if fd_opt is .None {
+        return (false, std.sys.Interest.empty())
+    }
+    if fd_opt is .Some(fd) {
+        let bfd = std.os.Fd.borrow(fd)
+        if want.is_empty() {
+            if is_reg {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, bfd)? } catch { std.sys.IoError { .. } => () }
+            }
+            return (false, std.sys.Interest.empty())
+        }
+        if !is_reg {
+            let ok = try {
+                std.sys.Poll.register_fd(mut poller, bfd, tok, want)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return (ok, if ok { want } else { std.sys.Interest.empty() })
+        }
+        if cur != want {
+            let _ = try { std.sys.Poll.modify_fd(mut poller, bfd, tok, want)? } catch { std.sys.IoError { .. } => () }
+            return (true, want)
+        }
+        (true, cur)
+    } else {
+        (is_reg, cur)
+    }
+}
+
+priv fn close_conn(mut poller: std.sys.Poller, mut c: ProxyConn) needs { std.sys.Poll, std.sys.Net } {
+    c.stage = .Closed
+    if c.c_reg {
+        if c.client is .Some(fd) {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))? } catch { std.sys.IoError { .. } => () }
+        }
+        c.c_reg = false
+        c.c_interest = std.sys.Interest.empty()
+    }
+    if c.u_reg {
+        if c.upstream is .Some(fd) {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))? } catch { std.sys.IoError { .. } => () }
+        }
+        c.u_reg = false
+        c.u_interest = std.sys.Interest.empty()
+    }
+    let old_c = std.mem.replace(mut c.client, .None)
+    if move old_c is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    let old_u = std.mem.replace(mut c.upstream, .None)
+    if move old_u is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn drop_conn(mut poller: std.sys.Poller, move c: ProxyConn) needs { std.sys.Poll, std.sys.Net } {
+    close_conn(mut poller, mut c)
+    let ProxyConn { client, upstream, .. } = move c
+    if move client is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move upstream is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn fail_conn_with_http(mut c: ProxyConn, status: str, msg: str) {
+    c.u2c.clear()
+    let err_bytes = build_http_error(status, msg)
+    c.u2c.push_bytes(err_bytes.view_of())
+    c.stage = .SendingError
+    c.deadline_ns = 0u64
+}
+
+/// Non-blocking write of as many bytes as the socket accepts from the front of `buf`.
+/// Returns `true` if ok (possibly partial or WouldBlock), `false` on fatal socket error.
+priv fn flush_buf_to_fd(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if buf.is_empty() { return true }
+    let .Some(fd) = fd_opt else { return false }
+    while !buf.is_empty() {
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, buf, 0u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { return true }
+                buf.consume(n)
+            }
+            .Err(e) => {
+                if is_would_block(e) { return true }
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Non-blocking read into `buf` up to `max_bytes`.
+/// Returns: `0` = EOF, `1` = read some or WouldBlock, `2` = fatal error.
+priv fn read_fd_into(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes, max_bytes: u64) -> u8 needs { std.sys.Net } {
+    if max_bytes == 0u64 { return 1u8 }
+    let .Some(fd) = fd_opt else { return 2u8 }
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(fd, mut buf, max_bytes)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(0u64) => 0u8
+        .Ok(_n) => 1u8
+        .Err(e) => if is_would_block(e) { 1u8 } else { 2u8 }
+    }
+}
+
+priv fn resolve_loopback_addr(host: str, port: u16) -> std.sys.SocketAddr {
+    let norm = normalize_host(host)
+    if norm == "::1" {
+        return std.sys.SocketAddr.localhost_v6(port)
+    }
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(norm)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v4 is .Some(ip) {
+        return std.sys.SocketAddr.v4(ip, port)
+    }
+    std.sys.SocketAddr.localhost(port)
+}
+
+priv fn start_upstream_dial(
+    mut poller: std.sys.Poller,
+    mut c: ProxyConn,
+    socks_port: u16,
+    now_ns: u64,
+) needs { std.sys.Net, IdnaCodec } {
+    c.is_loopback = is_loopback_host(c.dest_host)
+    let addr = if c.is_loopback {
+        resolve_loopback_addr(c.dest_host, c.dest_port)
+    } else {
+        std.sys.SocketAddr.localhost(socks_port)
+    }
+    let start_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        e => .Err(e)
+    }
+    match start_res {
+        .Err(e) => {
+            fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: upstream dial failed (${e.path})")
+        }
+        .Ok(.Connected { fd }) => {
+            let old_u = std.mem.replace(mut c.upstream, .Some(move fd))
+            if move old_u is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+            on_upstream_connected(mut c, now_ns)
+        }
+        .Ok(.InProgress { fd }) => {
+            let old_u = std.mem.replace(mut c.upstream, .Some(move fd))
+            if move old_u is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+            c.stage = .DialingUpstream
+            let tmo = if c.is_loopback { DIAL_LOOPBACK_TIMEOUT_NS } else { DIAL_SOCKS_TIMEOUT_NS }
+            c.deadline_ns = now_ns + tmo
+        }
+    }
+    let _ = poller
+}
+
+priv fn on_upstream_connected(mut c: ProxyConn, now_ns: u64) {
+    if c.is_loopback {
+        if c.is_connect {
+            c.u2c.push_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+            c.stage = .SendingConnectOk
+            c.deadline_ns = now_ns + HEAD_TIMEOUT_NS
+        } else {
+            // Rebuilt request + any pipelined bytes are already in c.c2u.
+            c.stage = .Relaying
+            c.deadline_ns = 0u64
+        }
+        return
+    }
+    // Start SOCKS5 greeting: VER=5, NMETHODS=1, NO_AUTH=0.
+    c.ctrl_buf.clear()
+    c.ctrl_buf.push_byte(5u8)
+    c.ctrl_buf.push_byte(1u8)
+    c.ctrl_buf.push_byte(0u8)
+    c.stage = .SocksGreetWrite
+    c.deadline_ns = now_ns + SOCKS_GREET_TIMEOUT_NS
+}
+
+priv fn step_conn_io(
+    mut poller: std.sys.Poller,
+    mut c: ProxyConn,
+    socks_port: u16,
+    now_ns: u64,
+    is_client_ev: bool,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Net, std.sys.Poll, IdnaCodec } {
+    if c.stage is .Closed { return }
+
+    match c.stage {
+        .ReadingHead => {
+            if !is_client_ev { return }
+            if ev.error {
+                close_conn(mut poller, mut c)
+                return
+            }
+            let space = if c.head_buf.len() >= MAX_HEAD_BYTES { 0u64 } else { MAX_HEAD_BYTES - c.head_buf.len() }
+            if space == 0u64 {
+                fail_conn_with_http(mut c, "431 Request Header Fields Too Large", "Headers too large")
+                return
+            }
+            let r = read_fd_into(c.client, mut c.head_buf, space)
+            if r == 0u8 || r == 2u8 {
+                close_conn(mut poller, mut c)
+                return
+            }
+            let end_opt = find_header_end(c.head_buf.view_of())
+            if end_opt is .Some(head_end) {
+                let raw_view = c.head_buf.view_of()
+                let parsed: Result<ParsedProxyRequest, HttpParseError> = try {
+                    .Ok(parse_http_head(raw_view[0..head_end - 4u64])?)
+                } catch {
+                    e => .Err(e)
+                }
+                match parsed {
+                    .Err(e) => {
+                        fail_conn_with_http(mut c, e.status, e.message)
+                    }
+                    .Ok(.Connect { host, port }) => {
+                        c.is_connect = true
+                        c.dest_host = host
+                        c.dest_port = port
+                        if head_end < c.head_buf.len() {
+                            c.c2u.push_bytes(raw_view[head_end..c.head_buf.len()])
+                        }
+                        c.head_buf.clear()
+                        start_upstream_dial(mut poller, mut c, socks_port, now_ns)
+                    }
+                    .Ok(.Forward { host, port, outgoing_head }) => {
+                        c.is_connect = false
+                        c.dest_host = host
+                        c.dest_port = port
+                        c.c2u.push_bytes(outgoing_head.view_of())
+                        if head_end < c.head_buf.len() {
+                            c.c2u.push_bytes(raw_view[head_end..c.head_buf.len()])
+                        }
+                        c.head_buf.clear()
+                        start_upstream_dial(mut poller, mut c, socks_port, now_ns)
+                    }
+                }
+            }
+        }
+        .SendingError => {
+            if !is_client_ev { return }
+            if !flush_buf_to_fd(c.client, mut c.u2c) || c.u2c.is_empty() {
+                close_conn(mut poller, mut c)
+            }
+        }
+        .DialingUpstream => {
+            if is_client_ev {
+                if ev.error || ev.hangup {
+                    close_conn(mut poller, mut c)
+                }
+                return
+            }
+            if c.upstream is .Some(ufd) {
+                let ok: bool = try {
+                    std.sys.Net.connect_finish(ufd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok {
+                    fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: upstream connection refused")
+                    return
+                }
+                on_upstream_connected(mut c, now_ns)
+            }
+        }
+        .SocksGreetWrite => {
+            if is_client_ev { return }
+            if !flush_buf_to_fd(c.upstream, mut c.ctrl_buf) {
+                fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 greeting write failed")
+                return
+            }
+            if c.ctrl_buf.is_empty() {
+                c.stage = .SocksGreetRead
+                c.deadline_ns = now_ns + SOCKS_GREET_TIMEOUT_NS
+            }
+        }
+        .SocksGreetRead => {
+            if is_client_ev { return }
+            let need = if c.ctrl_buf.len() >= 2u64 { 0u64 } else { 2u64 - c.ctrl_buf.len() }
+            let r = read_fd_into(c.upstream, mut c.ctrl_buf, need)
+            if r != 1u8 {
+                fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 greeting closed")
+                return
+            }
+            if c.ctrl_buf.len() >= 2u64 {
+                let v = c.ctrl_buf.view_of()
+                if v[0u64] != 5u8 || v[1u64] != 0u8 {
+                    fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 auth negotiation failed")
+                    return
+                }
+                c.ctrl_buf.clear()
+                let req_res: Result<std.bytes.Bytes, WinError> = try {
+                    .Ok(encode_socks5_connect(c.dest_host, c.dest_port)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match req_res {
+                    .Err(e) => fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: ${e.message}")
+                    .Ok(req) => {
+                        c.ctrl_buf = move req
+                        c.stage = .SocksConnectWrite
+                        c.deadline_ns = now_ns + SOCKS_CONNECT_TIMEOUT_NS
+                    }
+                }
+            }
+        }
+        .SocksConnectWrite => {
+            if is_client_ev { return }
+            if !flush_buf_to_fd(c.upstream, mut c.ctrl_buf) {
+                fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 connect write failed")
+                return
+            }
+            if c.ctrl_buf.is_empty() {
+                c.stage = .SocksConnectRead
+                c.deadline_ns = now_ns + SOCKS_CONNECT_TIMEOUT_NS
+            }
+        }
+        .SocksConnectRead => {
+            if is_client_ev { return }
+            let r = read_fd_into(c.upstream, mut c.ctrl_buf, 300u64)
+            if r != 1u8 {
+                fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 connect reply closed")
+                return
+            }
+            match parse_socks5_reply(c.ctrl_buf.view_of()) {
+                .Incomplete => {}
+                .Rejected { reason } => {
+                    fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: $reason")
+                }
+                .Ok { consumed } => {
+                    // Any extra bytes past the SOCKS5 reply belong to the upstream stream.
+                    let v = c.ctrl_buf.view_of()
+                    if consumed < c.ctrl_buf.len() {
+                        c.u2c.push_bytes(v[consumed..c.ctrl_buf.len()])
+                    }
+                    c.ctrl_buf.clear()
+                    if c.is_connect {
+                        // Send `200 Connection Established` ahead of any buffered upstream bytes.
+                        let prefix = std.bytes.Bytes.new()
+                        prefix.push_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+                        prefix.push_bytes(c.u2c.view_of())
+                        c.u2c = move prefix
+                        c.stage = .SendingConnectOk
+                        c.deadline_ns = now_ns + HEAD_TIMEOUT_NS
+                    } else {
+                        c.stage = .Relaying
+                        c.deadline_ns = 0u64
+                    }
+                }
+            }
+        }
+        .SendingConnectOk => {
+            if !is_client_ev { return }
+            if !flush_buf_to_fd(c.client, mut c.u2c) {
+                close_conn(mut poller, mut c)
+                return
+            }
+            if c.u2c.is_empty() {
+                c.stage = .Relaying
+                c.deadline_ns = 0u64
+            }
+        }
+        .Relaying => {
+            if is_client_ev {
+                if ev.writable && !c.u2c.is_empty() {
+                    if !flush_buf_to_fd(c.client, mut c.u2c) {
+                        close_conn(mut poller, mut c)
+                        return
+                    }
+                }
+                if (ev.readable || ev.hangup || ev.error) && !c.c_eof_in && c.c2u.len() < RELAY_BUF_CAP {
+                    let cap = std.num.min<u64>(READ_CHUNK_BYTES, RELAY_BUF_CAP - c.c2u.len())
+                    let r = read_fd_into(c.client, mut c.c2u, cap)
+                    if r == 0u8 {
+                        c.c_eof_in = true
+                        if c.drain_deadline_ns == 0u64 { c.drain_deadline_ns = now_ns + HALF_CLOSE_DRAIN_NS }
+                    } else if r == 2u8 {
+                        close_conn(mut poller, mut c)
+                        return
+                    }
+                }
+                // Try immediate write-through to upstream to cut latency.
+                if !c.c2u.is_empty() {
+                    if !flush_buf_to_fd(c.upstream, mut c.c2u) {
+                        close_conn(mut poller, mut c)
+                        return
+                    }
+                }
+            } else {
+                if ev.writable && !c.c2u.is_empty() {
+                    if !flush_buf_to_fd(c.upstream, mut c.c2u) {
+                        close_conn(mut poller, mut c)
+                        return
+                    }
+                }
+                if (ev.readable || ev.hangup || ev.error) && !c.u_eof_in && c.u2c.len() < RELAY_BUF_CAP {
+                    let cap = std.num.min<u64>(READ_CHUNK_BYTES, RELAY_BUF_CAP - c.u2c.len())
+                    let r = read_fd_into(c.upstream, mut c.u2c, cap)
+                    if r == 0u8 {
+                        c.u_eof_in = true
+                        if c.drain_deadline_ns == 0u64 { c.drain_deadline_ns = now_ns + HALF_CLOSE_DRAIN_NS }
+                    } else if r == 2u8 {
+                        if !c.u2c.is_empty() {
+                            c.u_eof_in = true
+                            if c.drain_deadline_ns == 0u64 { c.drain_deadline_ns = now_ns + HALF_CLOSE_DRAIN_NS }
+                        } else {
+                            close_conn(mut poller, mut c)
+                            return
+                        }
+                    }
+                }
+                // Try immediate write-through to client.
+                if !c.u2c.is_empty() {
+                    if !flush_buf_to_fd(c.client, mut c.u2c) {
+                        close_conn(mut poller, mut c)
+                        return
+                    }
+                }
+            }
+            // Propagate half-close EOF once buffered bytes finish draining.
+            if c.c_eof_in && c.c2u.is_empty() && !c.u_shut_out {
+                if c.upstream is .Some(ufd) {
+                    let _ = try { std.sys.Net.shutdown_write(ufd)? } catch { std.sys.IoError { .. } => () }
+                }
+                c.u_shut_out = true
+            }
+            if c.u_eof_in && c.u2c.is_empty() && !c.c_shut_out {
+                if c.client is .Some(cfd) {
+                    let _ = try { std.sys.Net.shutdown_write(cfd)? } catch { std.sys.IoError { .. } => () }
+                }
+                c.c_shut_out = true
+            }
+            if c.c_shut_out && c.u_shut_out {
+                close_conn(mut poller, mut c)
+            }
+        }
+        .Closed => {}
+    }
+}
+
+priv fn update_conn_interests(mut poller: std.sys.Poller, mut c: ProxyConn) needs { std.sys.Poll } {
+    if c.stage is .Closed { return }
+    let want_c_r = false
+    let want_c_w = false
+    let want_u_r = false
+    let want_u_w = false
+
+    match c.stage {
+        .ReadingHead => { want_c_r = true }
+        .SendingError => { want_c_w = !c.u2c.is_empty() }
+        .DialingUpstream => { want_c_r = true; want_u_w = true }
+        .SocksGreetWrite | .SocksConnectWrite => { want_u_w = !c.ctrl_buf.is_empty() }
+        .SocksGreetRead | .SocksConnectRead => { want_u_r = true }
+        .SendingConnectOk => { want_c_w = !c.u2c.is_empty() }
+        .Relaying => {
+            want_c_r = !c.c_eof_in && c.c2u.len() < RELAY_BUF_CAP
+            want_c_w = !c.u2c.is_empty()
+            want_u_r = !c.u_eof_in && c.u2c.len() < RELAY_BUF_CAP
+            want_u_w = !c.c2u.is_empty()
+        }
+        .Closed => {}
+    }
+
+    let (cr, ci) = sync_fd_interest(
+        mut poller, c.client, c.c_reg, c.c_interest, token_for_client(c.id), interest_rw(want_c_r, want_c_w)
+    )
+    c.c_reg = cr
+    c.c_interest = ci
+    let (ur, ui) = sync_fd_interest(
+        mut poller, c.upstream, c.u_reg, c.u_interest, token_for_upstream(c.id), interest_rw(want_u_r, want_u_w)
+    )
+    c.u_reg = ur
+    c.u_interest = ui
+}
+
+pub fn run_proxy_reactor(
+    http_port: u16,
+    socks_port: u16,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    ready_tx: std.sync.Sink<Result<(), str>>,
+    waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+) needs { std.sys.Net, std.sys.Poll, IdnaCodec } {
+    let bind_addr = std.sys.SocketAddr.localhost(http_port)
+    let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 128i32 }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(bind_addr, opts)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            let _ = ready_tx.try_send(.Err("Failed to bind HTTP proxy on 127.0.0.1:$http_port ($path)"))
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => () }
+
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = ready_tx.try_send(.Err("Failed to open WSAPoll queue"))
+            return
+        }
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    }
+
+    let reg_ok = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            std.os.Fd.borrow(listener),
+            std.sys.Token { raw: LISTENER_TOKEN_RAW },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg_ok {
+        let _ = ready_tx.try_send(.Err("Failed to register HTTP listener in poller"))
+        return
+    }
+
+    let waker_opt: Option<std.sys.Waker> = try {
+        .Some(poller.waker(std.sys.Token { raw: PROXY_WAKE_TOKEN_RAW })?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if move waker_opt is .Some(w) {
+        waker_slot.with_mutex() { mut slot =>
+            let prev = std.mem.replace(mut slot, .Some(move w))
+            if move prev is .Some(old_w) { old_w.release() }
+        }
+    }
+
+    let _ = ready_tx.try_send(.Ok(()))
+
+    let conns: Vec<ProxyConn> = Vec.new_linear<ProxyConn>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+
+    while !stop_flag.with({ a => a.load(.Acquire) }) {
+        let _n = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(POLL_IDLE_SLICE_NS))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if stop_flag.with({ a => a.load(.Acquire) }) {
+            break
+        }
+        let now_ns = std.perf.now_ns()
+
+        for ev in events {
+            if ev.token.raw == PROXY_WAKE_TOKEN_RAW {
+                continue
+            }
+            if ev.token.raw == LISTENER_TOKEN_RAW {
+                loop {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match acc {
+                        .Err(_) => break
+                        .Ok(cfd) => {
+                            let id = conns.len_linear()
+                            let nc = ProxyConn {
+                                id,
+                                client: .Some(move cfd),
+                                deadline_ns: now_ns + HEAD_TIMEOUT_NS,
+                            }
+                            update_conn_interests(mut poller, mut nc)
+                            conns.push_linear(move nc)
+                        }
+                    }
+                }
+                continue
+            }
+            if ev.token.raw >= CONN_TOKEN_BASE {
+                let rel = ev.token.raw - CONN_TOKEN_BASE
+                let cid = rel / 2u64
+                let is_client_ev = (rel % 2u64) == 0u64
+                if cid < conns.len_linear() {
+                    if !(conns[cid].stage is .Closed) {
+                        step_conn_io(mut poller, mut conns[cid], socks_port, now_ns, is_client_ev, ev)
+                        if !(conns[cid].stage is .Closed) {
+                            update_conn_interests(mut poller, mut conns[cid])
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sweep timeouts & half-close drains.
+        for cid in 0u64..conns.len_linear() {
+            if !(conns[cid].stage is .Closed) {
+                let timed_out = (conns[cid].deadline_ns > 0u64 && now_ns >= conns[cid].deadline_ns)
+                    || (conns[cid].drain_deadline_ns > 0u64 && now_ns >= conns[cid].drain_deadline_ns)
+                if timed_out {
+                    close_conn(mut poller, mut conns[cid])
+                }
+            }
+        }
+
+        // Trim trailing closed slots to keep Vec compact over long uptimes.
+        while !conns.is_empty_linear() {
+            let last_ix = conns.len_linear() - 1u64
+            if conns[last_ix].stage is .Closed {
+                let popped: Option<ProxyConn> = try {
+                    .Some(conns.pop_linear()?)
+                } catch {
+                    std.NotFound {} => .None
+                }
+                if move popped is .Some(pc) {
+                    drop_conn(mut poller, move pc)
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    std.Vec.drain_with(move conns) { move pc =>
+        drop_conn(mut poller, move pc)
+    }
+
+    let _ = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(listener))? } catch { std.sys.IoError { .. } => () }
+    waker_slot.with_mutex() { mut slot =>
+        let prev = std.mem.replace(mut slot, .None)
+        if move prev is .Some(old_w) { old_w.release() }
+    }
+}
+
+/// Signal the proxy reactor to stop and wake its poller OUTSIDE the mutex (lockdep-safe).
+pub fn signal_proxy_stop(
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+) {
+    stop_flag.with({ a => a.store(true, .Release) })
+    let taken_waker = waker_slot.with_mutex() { mut slot =>
+        std.mem.replace(mut slot, .None)
+    }
+    if move taken_waker is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}

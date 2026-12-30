@@ -1,0 +1,204 @@
+/// Console CLI entrypoint for Minimal SSH VPN (shares 100% of logic with `core`).
+/// Supports `--cli`, `--no-proxy`, `--verbose`, `--restore-proxy`, `--help`, and `SSH_VPN_ASKPASS_MODE=1`.
+namespace cli
+
+priv fn log_line(msg: str) needs { core.LocalClock, std.sys.Stdio } {
+    let ts = core.format_local_hms()
+    let _ = try { std.sys.Stdio.write_out("[$ts] $msg\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.tasks.PoolTasks,
+        core.WinPlatformSys,
+        core.WinRegistry.Live,
+        core.LocalClock.Live,
+        core.IdnaCodec.Live,
+    } {
+        if core.maybe_handle_askpass() {
+            return 0u8
+        }
+
+        let no_proxy = false
+        let verbose = false
+        let restore_proxy = false
+        let show_help = false
+
+        let i: u64 = 0u64
+        loop {
+            match std.sys.Env.arg(i) {
+                .Some(a) => {
+                    if a == "--no-proxy" { no_proxy = true }
+                    else if a == "--verbose" { verbose = true }
+                    else if a == "--restore-proxy" { restore_proxy = true }
+                    else if a == "--help" || a == "-h" { show_help = true }
+                    i += 1u64
+                }
+                .None => break
+            }
+        }
+
+        if show_help {
+            let text = "Minimal SSH VPN (Blood native CLI)\n\nUsage:\n  ssh-vpn-cli.exe [--cli] [--no-proxy] [--verbose] [--restore-proxy] [--help]\n"
+            let _ = try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+
+        let app_dir = core.resolve_app_dir()
+        let cfg_path = core.config_path_in(app_dir)
+        let backup_path = core.backup_path_in(app_dir)
+        let win_proxy = core.WinProxyManager.new(backup_path)
+        defer win_proxy.release()
+
+        if restore_proxy {
+            let restored = win_proxy.restore(true) catch {
+                core.WinError { message, .. } => {
+                    log_line("Failed to restore proxy: $message")
+                    return 1u8
+                }
+            }
+            let out_msg = if restored { "Windows system proxy restored." } else { "No proxy changes needed." }
+            let _ = try { std.sys.Stdio.write_out("$out_msg\n")? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+
+        let logger = core.SessionLogger.open(app_dir, "cli")
+        defer logger.release()
+        if logger.is_enabled() {
+            log_line("Session log: ${logger.file_path()}")
+        }
+
+        let cfg = core.load_config(cfg_path)
+        if no_proxy {
+            cfg.set_system_proxy = false
+        }
+        logger.log_config_summary(cfg)
+
+        let recovered = win_proxy.restore_if_dirty() catch {
+            core.WinError { .. } => false
+        }
+        if recovered {
+            logger.log("WARN", "WINPROXY", "Recovered Windows system proxy from previous session.")
+            log_line("Recovered Windows system proxy from previous session.")
+        }
+
+        let askpass_exe = std.sys.Process.self_path() catch {
+            std.sys.IoError { .. } => "ssh-vpn-cli.exe"
+        }
+        let ssh_exe_opt = core.find_ssh_exe()
+        let base_env = core.build_base_env(askpass_exe)
+
+        let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+            std.sys.IoError { path, .. } => {
+                logger.log("ERROR", "APP", "Failed to install signal watcher ($path)")
+                log_line("Failed to install signal watcher ($path)")
+                return 1u8
+            }
+        }
+
+        let shared = core.TunnelShared.new()
+        let stop_ch = std.sync.Channel.new<u8>(8u64)
+        let ev_ch = std.sync.Channel.new<core.UiEvent>(256u64)
+
+        core.reset_tunnel_stop(shared, stop_ch)
+        let sh_w = shared.share()
+        let tx_w = ev_ch.sink()
+        let wp_w = win_proxy.share()
+        let cfg_w = core.Config.clone_owned(cfg)
+
+        scope {
+            let worker_task = fork {
+                core.run_tunnel_worker(cfg_w, verbose, ssh_exe_opt, base_env, wp_w, sh_w, stop_ch, tx_w)
+            }
+
+            loop {
+                // Drain tunnel events for console display and persistent session log.
+                let batch: Vec<core.UiEvent> = []
+                let _n = ev_ch.drain(mut batch)
+                for ev in batch {
+                    match ev {
+                        .Log { msg } => {
+                            let cat = if msg.starts_with("[ssh]") { "SSH" } else if msg.contains("system proxy") { "WINPROXY" } else { "APP" }
+                            let lvl = if msg.starts_with("Error:") || msg.starts_with("Tunnel failed:") { "ERROR" } else if msg.starts_with("Warning:") { "WARN" } else { "INFO" }
+                            logger.log(lvl, cat, msg)
+                            log_line(msg)
+                        }
+                        .Status { state, label } => {
+                            let st_name = match state {
+                                .Connected => "connected"
+                                .Connecting => "connecting"
+                                .Disconnected => "disconnected"
+                            }
+                            logger.log("INFO", "STATUS", "$st_name: $label")
+                            log_line("STATUS: $st_name - $label")
+                        }
+                        .Account { summary } => {
+                            if !summary.is_empty() {
+                                logger.log("INFO", "ACCOUNT", summary)
+                                log_line("ACCOUNT: $summary")
+                            }
+                        }
+                        .Ports { socks_port, http_port } => {
+                            logger.log("INFO", "PROXY", "SOCKS5=127.0.0.1:$socks_port HTTP=127.0.0.1:$http_port")
+                            log_line("PORTS: SOCKS5=127.0.0.1:$socks_port HTTP=127.0.0.1:$http_port")
+                        }
+                        .IpResult { value } => {
+                            logger.log("INFO", "IP", "External IP via proxy: $value")
+                            log_line("IP: $value")
+                        }
+                        .IpError { msg } => {
+                            logger.log("ERROR", "IP", "IP check failed: $msg")
+                            log_line("IP ERROR: $msg")
+                        }
+                        .EnableConnect => {}
+                    }
+                }
+
+                if !shared.with({ st => st.running.load(.Acquire) }) {
+                    break
+                }
+
+                let got_sig = try {
+                    std.sys.Signals.try_recv(sig_watcher)?
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if got_sig is .Some(_) {
+                    logger.log("INFO", "APP", "Stopping due to interrupt signal.")
+                    log_line("Stopping...")
+                    core.signal_tunnel_stop(shared, stop_ch)
+                    break
+                }
+
+                std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+            }
+
+            core.signal_tunnel_stop(shared, stop_ch)
+            let _ = std.tasks.Task.join_ok(move worker_task)
+        }
+        wp_w.release()
+        std.sync.Shared.release(move sh_w)
+        std.sync.Sink.release(move tx_w)
+
+        let _ = try { sig_watcher.close()? } catch { std.sys.IoError { .. } => () }
+
+        if win_proxy.is_active() {
+            logger.log("WARN", "WINPROXY", "Restoring active system proxy during final shutdown.")
+            let _ = try { win_proxy.restore(false)? } catch { core.WinError { .. } => false }
+        }
+        logger.log("INFO", "APP", "Disconnected cleanly.")
+        log_line("Disconnected cleanly.")
+
+        std.sync.Channel.release(move ev_ch)
+        std.sync.Channel.release(move stop_ch)
+        std.sync.Shared.release(move shared)
+        0u8
+    }
+}

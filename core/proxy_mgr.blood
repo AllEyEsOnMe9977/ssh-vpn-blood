@@ -1,0 +1,259 @@
+/// Manages HKCU Windows Internet Settings proxy with atomic JSON backup and exact restore.
+/// Uses Blood's `WinRegistry` and `std.sys.Fs` services so unit tests run with zero live mutations.
+namespace core
+
+pub const REG_INTERNET_SETTINGS: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+pub const REG_TYPE_SZ: u32 = 1u32
+pub const REG_TYPE_DWORD: u32 = 4u32
+
+pub const PROXY_OVERRIDE_VALUE: str =
+    "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>"
+
+@derive(Eq, Show, Copy)
+pub struct DwordSnapshotEntry {
+    pub exists: bool = false
+    pub value: Option<u32> = .None
+    pub reg_type: Option<u32> = .None
+}
+
+@derive(Eq, Show)
+pub struct SzSnapshotEntry {
+    pub exists: bool = false
+    pub value: Option<str> = .None
+    pub reg_type: Option<u32> = .None
+}
+
+/// Snapshot mirroring `ssh-vpn-client/proxy_backup.json` field-for-field.
+@derive(Eq, Show)
+pub struct ProxyBackup {
+    pub proxy_enable: DwordSnapshotEntry = DwordSnapshotEntry {}
+    pub proxy_server: SzSnapshotEntry = SzSnapshotEntry {}
+    pub proxy_override: SzSnapshotEntry = SzSnapshotEntry {}
+}
+
+priv fn write_dword_entry(mut w: std.json.Writer, key: str, e: DwordSnapshotEntry) {
+    w.key(key)
+    w.object() { mut w =>
+        w.key("exists")
+        w.bool(e.exists)
+        w.key("value")
+        match e.value {
+            .Some(v) => w.u64(v.to_u64())
+            .None => w.null()
+        }
+        w.key("type")
+        match e.reg_type {
+            .Some(t) => w.u64(t.to_u64())
+            .None => w.null()
+        }
+    }
+}
+
+priv fn write_sz_entry(mut w: std.json.Writer, key: str, e: SzSnapshotEntry) {
+    w.key(key)
+    w.object() { mut w =>
+        w.key("exists")
+        w.bool(e.exists)
+        w.key("value")
+        match e.value {
+            .Some(v) => w.str(v)
+            .None => w.null()
+        }
+        w.key("type")
+        match e.reg_type {
+            .Some(t) => w.u64(t.to_u64())
+            .None => w.null()
+        }
+    }
+}
+
+pub fn encode_proxy_backup(b: ProxyBackup) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        write_dword_entry(mut w, "ProxyEnable", b.proxy_enable)
+        write_sz_entry(mut w, "ProxyServer", b.proxy_server)
+        write_sz_entry(mut w, "ProxyOverride", b.proxy_override)
+    }
+    let raw = w.finish()
+    std.json.format_pretty_with(raw, std.json.PrettyOptions { indent: 2u64 }) catch { std.json.Bad { .. } => raw }
+}
+
+priv fn decode_dword_entry(cur: std.json.Cursor, key: str) -> DwordSnapshotEntry fails { std.json.Bad } {
+    let .Some(obj) = cur.opt_field(key)? else { return DwordSnapshotEntry {} }
+    let exists = obj.bool_or("exists", false)?
+    let value: Option<u32> = if exists {
+        match obj.opt_u64("value")? {
+            .Some(n) => .Some(n.to_u32())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let reg_type: Option<u32> = if exists {
+        match obj.opt_u64("type")? {
+            .Some(n) => .Some(n.to_u32())
+            .None => .Some(REG_TYPE_DWORD)
+        }
+    } else {
+        .None
+    }
+    DwordSnapshotEntry { exists, value, reg_type }
+}
+
+priv fn decode_sz_entry(cur: std.json.Cursor, key: str) -> SzSnapshotEntry fails { std.json.Bad } {
+    let .Some(obj) = cur.opt_field(key)? else { return SzSnapshotEntry {} }
+    let exists = obj.bool_or("exists", false)?
+    let value: Option<str> = if exists { obj.opt_str("value")? } else { .None }
+    let reg_type: Option<u32> = if exists {
+        match obj.opt_u64("type")? {
+            .Some(n) => .Some(n.to_u32())
+            .None => .Some(REG_TYPE_SZ)
+        }
+    } else {
+        .None
+    }
+    SzSnapshotEntry { exists, value, reg_type }
+}
+
+pub fn decode_proxy_backup(text: str) -> ProxyBackup fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    ProxyBackup {
+        proxy_enable: decode_dword_entry(cur, "ProxyEnable")?
+        proxy_server: decode_sz_entry(cur, "ProxyServer")?
+        proxy_override: decode_sz_entry(cur, "ProxyOverride")?
+    }
+}
+
+/// Thread-safe proxy state holder.
+pub struct ProxyState {
+    pub backup_path: str
+    pub active: bool = false
+}
+
+pub struct WinProxyManager {
+    priv state: std.sync.Shared<std.sync.Mutex<ProxyState>>
+}
+
+pub fn WinProxyManager.new(backup_path: str) -> WinProxyManager {
+    WinProxyManager {
+        state: std.sync.Shared.new_mutex(ProxyState { backup_path: backup_path.clone(), active: false })
+    }
+}
+
+pub fn WinProxyManager.share(m: WinProxyManager) -> WinProxyManager {
+    WinProxyManager { state: m.state.share() }
+}
+
+pub fn WinProxyManager.release(move m: WinProxyManager) {
+    std.sync.Shared.release_mutex(move m.state)
+}
+
+pub fn WinProxyManager.is_active(m: WinProxyManager) -> bool {
+    m.state.with_mutex() { mut st => st.active }
+}
+
+priv fn read_current_snapshot() -> ProxyBackup needs { WinRegistry } fails { WinError } {
+    let pe = WinRegistry.query_dword(REG_INTERNET_SETTINGS, "ProxyEnable")?
+    let ps = WinRegistry.query_sz(REG_INTERNET_SETTINGS, "ProxyServer")?
+    let po = WinRegistry.query_sz(REG_INTERNET_SETTINGS, "ProxyOverride")?
+    ProxyBackup {
+        proxy_enable: DwordSnapshotEntry {
+            exists: pe.exists,
+            value: if pe.exists { .Some(pe.value) } else { .None },
+            reg_type: if pe.exists { .Some(REG_TYPE_DWORD) } else { .None },
+        }
+        proxy_server: SzSnapshotEntry {
+            exists: ps.exists,
+            value: if ps.exists { .Some(ps.value) } else { .None },
+            reg_type: if ps.exists { .Some(ps.reg_type) } else { .None },
+        }
+        proxy_override: SzSnapshotEntry {
+            exists: po.exists,
+            value: if po.exists { .Some(po.value) } else { .None },
+            reg_type: if po.exists { .Some(po.reg_type) } else { .None },
+        }
+    }
+}
+
+/// Enable Windows system proxy pointing at `127.0.0.1:<http_port>`, writing `proxy_backup.json` first.
+pub fn WinProxyManager.enable(m: WinProxyManager, http_port: u16) needs { WinRegistry, std.sys.Fs } fails { WinError } {
+    m.state.with_mutex() { mut st =>
+        let backup_exists = std.sys.Fs.exists(st.backup_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !backup_exists {
+            let snap = read_current_snapshot()?
+            let encoded = encode_proxy_backup(snap)
+            std.sys.write_text(st.backup_path, encoded) catch {
+                std.sys.IoError { path, .. } => fail WinError { code: -1i32, message: "Failed to write backup $path" }
+            }
+        }
+        WinRegistry.set_dword(REG_INTERNET_SETTINGS, "ProxyEnable", 1u32)?
+        WinRegistry.set_sz(REG_INTERNET_SETTINGS, "ProxyServer", REG_TYPE_SZ, "127.0.0.1:$http_port")?
+        WinRegistry.set_sz(REG_INTERNET_SETTINGS, "ProxyOverride", REG_TYPE_SZ, PROXY_OVERRIDE_VALUE)?
+        st.active = true
+        WinRegistry.notify_proxy_change()
+    }
+}
+
+priv fn restore_sz(name: str, entry: SzSnapshotEntry) needs { WinRegistry } fails { WinError } {
+    if entry.exists {
+        let rtype = entry.reg_type ?? REG_TYPE_SZ
+        let val = entry.value ?? ""
+        WinRegistry.set_sz(REG_INTERNET_SETTINGS, name, rtype, val)?
+    } else {
+        WinRegistry.delete_value(REG_INTERNET_SETTINGS, name)?
+    }
+}
+
+/// Restore previous proxy settings from `proxy_backup.json` and remove the backup file.
+pub fn WinProxyManager.restore(
+    m: WinProxyManager,
+    force_disable_if_missing: bool,
+) -> bool needs { WinRegistry, std.sys.Fs } fails { WinError } {
+    m.state.with_mutex() { mut st =>
+        let backup_exists = std.sys.Fs.exists(st.backup_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if backup_exists {
+            let text = std.sys.Fs.read_text(st.backup_path) catch {
+                std.sys.IoError { path, .. } => fail WinError { code: -2i32, message: "Failed to read backup $path" }
+                std.Malformed { .. } => fail WinError { code: -3i32, message: "Backup file is invalid UTF-8" }
+            }
+            let snap = decode_proxy_backup(text) catch {
+                std.json.Bad { .. } => fail WinError { code: -4i32, message: "Backup file contains invalid JSON" }
+            }
+            if snap.proxy_enable.exists {
+                let v = snap.proxy_enable.value ?? 0u32
+                WinRegistry.set_dword(REG_INTERNET_SETTINGS, "ProxyEnable", v)?
+            } else {
+                WinRegistry.delete_value(REG_INTERNET_SETTINGS, "ProxyEnable")?
+            }
+            restore_sz("ProxyServer", snap.proxy_server)?
+            restore_sz("ProxyOverride", snap.proxy_override)?
+            let _ = try { std.sys.Fs.remove(st.backup_path)? } catch { std.sys.IoError { .. } => () }
+            st.active = false
+            WinRegistry.notify_proxy_change()
+            return true
+        }
+        if force_disable_if_missing {
+            WinRegistry.set_dword(REG_INTERNET_SETTINGS, "ProxyEnable", 0u32)?
+            st.active = false
+            WinRegistry.notify_proxy_change()
+            return true
+        }
+        false
+    }
+}
+
+/// Recover Windows proxy settings if a stale `proxy_backup.json` exists from a prior crash.
+pub fn WinProxyManager.restore_if_dirty(m: WinProxyManager) -> bool needs { WinRegistry, std.sys.Fs } fails { WinError } {
+    let exists = m.state.with_mutex() { mut st =>
+        std.sys.Fs.exists(st.backup_path) catch { std.sys.IoError { .. } => false }
+    }
+    if exists {
+        return m.restore(false)?
+    }
+    false
+}

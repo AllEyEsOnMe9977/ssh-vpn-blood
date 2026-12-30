@@ -1,0 +1,95 @@
+/// External IP verification through the local HTTP proxy using Windows WinHTTP (OS Schannel TLS).
+namespace core
+
+@derive(Eq, Show)
+pub struct IpCheckError {
+    pub message: str
+    pub attempts: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct IpCheckOutcome {
+    pub summary: str
+    pub endpoint: str
+    pub attempts: Vec<str>
+}
+
+priv struct IpEndpoint {
+    url: str
+    ip_key: str
+    country_key: str
+}
+
+priv const IP_ENDPOINTS: [IpEndpoint; 3] = [
+    IpEndpoint { url: "https://ipwho.is/", ip_key: "ip", country_key: "country" },
+    IpEndpoint { url: "https://api.ipify.org?format=json", ip_key: "ip", country_key: "" },
+    IpEndpoint { url: "http://ip-api.com/json", ip_key: "query", country_key: "country" },
+]
+
+priv fn extract_ip_summary(body: str, ip_key: str, country_key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes)
+    let ip_opt = try { cur.opt_str(ip_key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(raw_ip) = ip_opt else { return .None }
+    let ip = raw_ip.trim()
+    if ip.is_empty() {
+        return .None
+    }
+    if !country_key.is_empty() {
+        let c_opt = try { cur.opt_str(country_key)? } catch { std.json.Bad { .. } => .None }
+        if c_opt is .Some(raw_country) {
+            let country = raw_country.trim()
+            if !country.is_empty() {
+                return .Some("$ip ($country)")
+            }
+        }
+    }
+    .Some(ip.clone())
+}
+
+/// Query fallback IP geolocation endpoints sequentially through `127.0.0.1:<http_port>`,
+/// capturing per-endpoint diagnostic lines for persistent session logging.
+pub fn check_external_ip_detailed(
+    http_port: u16,
+    timeout_ms: u32 = 10_000u32,
+) -> IpCheckOutcome needs { ProxyHttpClient } fails { IpCheckError } {
+    let last_err = "No IP endpoints responded"
+    let attempts: Vec<str> = []
+    for ep in IP_ENDPOINTS {
+        let fetched: Option<(u32, str)> = try {
+            .Some(ProxyHttpClient.get_via_proxy(http_port, ep.url, "MinimalSSHVPN/1.0", timeout_ms)?)
+        } catch {
+            WinError { message, .. } => {
+                last_err = message.clone()
+                attempts.push("${ep.url} -> ERROR: $message")
+                .None
+            }
+        }
+        if fetched is .Some((status, body)) {
+            if status >= 200u32 && status < 300u32 {
+                if extract_ip_summary(body, ep.ip_key, ep.country_key) is .Some(summary) {
+                    attempts.push("${ep.url} -> HTTP $status OK ($summary)")
+                    return IpCheckOutcome {
+                        summary,
+                        endpoint: ep.url.clone(),
+                        attempts,
+                    }
+                }
+                last_err = "Invalid JSON response from ${ep.url}"
+                attempts.push("${ep.url} -> HTTP $status invalid JSON")
+            } else {
+                last_err = "HTTP $status from ${ep.url}"
+                attempts.push("${ep.url} -> HTTP $status")
+            }
+        }
+    }
+    fail IpCheckError { message: last_err, attempts }
+}
+
+/// Query fallback IP geolocation endpoints sequentially through `127.0.0.1:<http_port>`.
+pub fn check_external_ip(
+    http_port: u16,
+    timeout_ms: u32 = 10_000u32,
+) -> str needs { ProxyHttpClient } fails { IpCheckError } {
+    check_external_ip_detailed(http_port, timeout_ms)?.summary
+}

@@ -1,0 +1,114 @@
+/// SOCKS5 (RFC 1928) client encoder/decoder with remote DNS resolution (`ATYP=0x03`) via `IdnaCodec`.
+namespace core
+
+/// Return human-readable reason for a SOCKS5 reply code (`rep` byte).
+pub fn socks5_error_reason(rep: u8) -> str {
+    match rep {
+        1u8 => "general SOCKS server failure"
+        2u8 => "connection not allowed by ruleset"
+        3u8 => "network unreachable"
+        4u8 => "host unreachable"
+        5u8 => "connection refused"
+        6u8 => "TTL expired"
+        7u8 => "command not supported"
+        8u8 => "address type not supported"
+        _ => "code ${rep.to_u64()}"
+    }
+}
+
+priv fn strip_brackets(host: str) -> str {
+    let s = host.trim()
+    if s.starts_with("[") && s.ends_with("]") && s.len() >= 2u64 {
+        return s[1u64..s.len() - 1u64].clone()
+    }
+    s.clone()
+}
+
+/// Encode a SOCKS5 address field (`ATYP` + addr bytes) matching `ssh_vpn.py:_encode_socks5_addr`.
+pub fn encode_socks5_addr(host: str) -> std.bytes.Bytes needs { IdnaCodec } fails { WinError } {
+    let clean = strip_brackets(host)
+    let out = std.bytes.Bytes.new()
+
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(clean)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v4 is .Some(ip) {
+        out.push_byte(1u8)
+        let oct = ip.octets()
+        out.push_bytes(oct)
+        return out
+    }
+
+    let v6: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(clean)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if v6 is .Some(ip) {
+        out.push_byte(4u8)
+        let oct = ip.octets()
+        out.push_bytes(oct)
+        return out
+    }
+
+    let encoded = IdnaCodec.to_ascii(clean)?
+    if encoded.len() > 255u64 {
+        fail WinError { code: -10i32, message: "Hostname too long for SOCKS5" }
+    }
+    out.push_byte(3u8)
+    out.push_byte(encoded.len().to_u8())
+    out.push_str(encoded)
+    out
+}
+
+/// Build the full SOCKS5 CONNECT request: `VER=5 CMD=1 RSV=0 <addr> <port_be>`.
+pub fn encode_socks5_connect(host: str, port: u16) -> std.bytes.Bytes needs { IdnaCodec } fails { WinError } {
+    let addr = encode_socks5_addr(host)?
+    let out = std.bytes.Bytes.with_capacity(5u64 + addr.len())
+    out.push_byte(5u8)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out.push_bytes(addr.view_of())
+    out.push_u16_be(port)
+    out
+}
+
+/// Result of inspecting an incrementally buffered SOCKS5 CONNECT reply.
+@derive(Eq, Show)
+pub enum Socks5ReplyState {
+    Incomplete
+    Ok { consumed: u64 }
+    Rejected { reason: str }
+}
+
+/// Parse a SOCKS5 CONNECT reply from `buf`. Supports fragmented reads for `ATYP` 1, 3, and 4.
+pub fn parse_socks5_reply(buf: [u8]) -> Socks5ReplyState {
+    if buf.len < 4u64 {
+        return .Incomplete
+    }
+    let ver = buf[0u64]
+    let rep = buf[1u64]
+    let atyp = buf[3u64]
+    if ver != 5u8 || rep != 0u8 {
+        return .Rejected { reason: "SOCKS5 connect rejected (${socks5_error_reason(rep)})" }
+    }
+    if atyp == 1u8 {
+        let need: u64 = 4u64 + 4u64 + 2u64
+        if buf.len < need { return .Incomplete }
+        .Ok { consumed: need }
+    } else if atyp == 3u8 {
+        if buf.len < 5u64 { return .Incomplete }
+        let name_len = buf[4u64].to_u64()
+        let need: u64 = 5u64 + name_len + 2u64
+        if buf.len < need { return .Incomplete }
+        .Ok { consumed: need }
+    } else if atyp == 4u8 {
+        let need: u64 = 4u64 + 16u64 + 2u64
+        if buf.len < need { return .Incomplete }
+        .Ok { consumed: need }
+    } else {
+        .Rejected { reason: "Unsupported SOCKS5 ATYP: ${atyp.to_u64()}" }
+    }
+}

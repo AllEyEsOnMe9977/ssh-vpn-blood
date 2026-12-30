@@ -1,0 +1,186 @@
+/// Thread-safe persistent session logger writing organized dated log files to `<app_dir>\logs\`.
+/// Rotates old `vpn-*.log` files automatically and never logs plaintext passwords.
+namespace core
+
+pub const DEFAULT_MAX_LOG_FILES: u64 = 25u64
+
+pub fn logs_dir_in(app_dir: str) -> str {
+    host_join(app_dir, "logs")
+}
+
+priv struct LoggerInner {
+    dir_path: str
+    file_path: str
+    file_name: str
+    enabled: bool
+}
+
+/// Shareable handle to the session log file inside `<app_dir>\logs\`.
+pub struct SessionLogger {
+    priv inner: std.sync.Shared<std.sync.Mutex<LoggerInner>>
+}
+
+priv fn sanitize_log_msg(msg: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, msg.len())
+    let at: u64 = 0u64
+    while at < msg.len() {
+        let dec = std.text.decode_char(msg, at)
+        let ch = msg[at..at + dec.len]
+        if ch == "\r" || ch == "\n" {
+            out.push(" ")
+        } else {
+            out.push(ch)
+        }
+        at += dec.len
+    }
+    out
+}
+
+priv fn sort_names_asc(mut names: Vec<str>) {
+    let n = names.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && names[j - 1u64] > names[j] {
+            let tmp = names[j - 1u64].clone()
+            names[j - 1u64] = names[j].clone()
+            names[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn prune_old_logs(logs_dir: str, max_files: u64) needs { std.sys.Fs } {
+    if max_files == 0u64 {
+        return
+    }
+    let entries = std.sys.Fs.list(logs_dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("vpn-") && e.name.ends_with(".log") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.len() <= max_files {
+        return
+    }
+    sort_names_asc(mut names)
+    let to_remove = names.len() - max_files
+    for i in 0u64..to_remove {
+        let p = host_join(logs_dir, names[i])
+        let _ = try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn append_raw_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(fd) = open_res else { return false }
+    let bytes = std.bytes.of_str(line)
+    let wrote_ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    wrote_ok
+}
+
+pub fn SessionLogger.open(
+    app_dir: str,
+    kind: str,
+    max_files: u64 = DEFAULT_MAX_LOG_FILES,
+) -> SessionLogger needs { std.sys.Fs, LocalClock } {
+    let dir_path = logs_dir_in(app_dir)
+    let stamp = format_local_file_stamp()
+    let dt = format_local_datetime()
+    let file_name = "vpn-$stamp-$kind.log"
+    let file_path = host_join(dir_path, file_name)
+
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(dir_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let enabled = if dir_ok {
+        let banner = "[$dt] [INFO] [APP] === Minimal SSH VPN ($kind) session started ===\r\n"
+        let ok = append_raw_line(file_path, banner)
+        if ok {
+            prune_old_logs(dir_path, max_files)
+        }
+        ok
+    } else {
+        false
+    }
+
+    let inner = std.sync.Shared.new_mutex(LoggerInner {
+        dir_path,
+        file_path,
+        file_name,
+        enabled,
+    })
+    SessionLogger { inner }
+}
+
+pub fn SessionLogger.share(lg: SessionLogger) -> SessionLogger {
+    SessionLogger { inner: lg.inner.share() }
+}
+
+pub fn SessionLogger.release(move lg: SessionLogger) {
+    let SessionLogger { inner } = move lg
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn SessionLogger.is_enabled(lg: SessionLogger) -> bool {
+    lg.inner.with_mutex({ mut st => st.enabled })
+}
+
+pub fn SessionLogger.dir_path(lg: SessionLogger) -> str {
+    lg.inner.with_mutex({ mut st => st.dir_path.clone() })
+}
+
+pub fn SessionLogger.file_path(lg: SessionLogger) -> str {
+    lg.inner.with_mutex({ mut st => st.file_path.clone() })
+}
+
+pub fn SessionLogger.file_name(lg: SessionLogger) -> str {
+    lg.inner.with_mutex({ mut st => st.file_name.clone() })
+}
+
+pub fn SessionLogger.log(
+    lg: SessionLogger,
+    level: str,
+    category: str,
+    msg: str,
+) needs { std.sys.Fs, LocalClock } {
+    let dt = format_local_datetime()
+    let clean = sanitize_log_msg(msg)
+    let line = "[$dt] [$level] [$category] $clean\r\n"
+    lg.inner.with_mutex() { mut st =>
+        if st.enabled {
+            let _ = append_raw_line(st.file_path, line)
+        }
+    }
+}
+
+/// Logs non-sensitive connection parameters with password strictly redacted.
+pub fn SessionLogger.log_config_summary(
+    lg: SessionLogger,
+    cfg: Config,
+) needs { std.sys.Fs, LocalClock } {
+    let pw_state = if cfg.password.is_empty() { "<empty>" } else { "<redacted>" }
+    lg.log(
+        "INFO",
+        "CONFIG",
+        "host=${cfg.host} port=${cfg.port} user=${cfg.username} password=$pw_state socks=${cfg.socks_port} http=${cfg.http_port} sys_proxy=${cfg.set_system_proxy} auto_reconnect=${cfg.auto_reconnect}",
+    )
+}

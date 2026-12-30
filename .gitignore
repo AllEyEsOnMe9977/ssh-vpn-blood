@@ -1,0 +1,19 @@
+# Build outputs, runtime credentials, logs, and shortcuts
+dist/
+config.json
+proxy_backup.json
+logs/
+*.log
+*.exe
+*.pdb
+*.obj
+*.lib
+*.lnk
+
+# Blood / compiler build caches
+.blood/
+target/
+build/
+
+# Local agent workspace rules
+AGENTS.md

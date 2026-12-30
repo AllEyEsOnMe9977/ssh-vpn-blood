@@ -1,0 +1,17 @@
+/// Core VPN engine: config, port probing, Windows proxy manager, HTTP->SOCKS5 proxy reactor,
+/// SSH tunnel supervisor, banner parser, and IP checker.
+Package {
+    name: "core"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    ffi: .Some { value: Ffi {
+        symbols: ["vpn_*"]
+        common: Link { include_dirs: ["native"] }
+        windows: Link {
+            c_sources: ["native/win_platform.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["advapi32", "wininet", "winhttp", "normaliz", "kernel32", "user32", "shell32"]
+        }
+    } }
+}

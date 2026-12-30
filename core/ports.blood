@@ -1,0 +1,58 @@
+/// Local loopback port probing and conflict-free port selection.
+/// `std.sys.Net.Live.listen` uses `SO_EXCLUSIVEADDRUSE` on Windows.
+namespace core
+
+@derive(Eq, Show)
+pub struct PortError {
+    pub message: str
+}
+
+/// Returns `true` if a TCP connection to `127.0.0.1:port` succeeds within `timeout_ms`.
+pub fn is_port_open(port: u16, timeout_ms: u64) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Returns `true` only if `127.0.0.1:port` can be exclusively bound right now.
+pub fn is_port_free(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1i32 }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    true
+}
+
+/// Return `preferred` if free and not equal to `exclude`, else scan upward up to +100.
+pub fn pick_free_port(preferred: u16, exclude: Option<u16>) -> u16 needs { std.sys.Net } fails { PortError } {
+    let start: u64 = preferred.to_u64()
+    for offset in 0u64..101u64 {
+        let candidate_u64 = start + offset
+        if candidate_u64 > 65535u64 {
+            break
+        }
+        let candidate = candidate_u64.to_u16()
+        if exclude is .Some(blocked) {
+            if candidate == blocked {
+                continue
+            }
+        }
+        if is_port_free(candidate) {
+            return candidate
+        }
+    }
+    fail PortError { message: "No free local port found near $preferred." }
+}
