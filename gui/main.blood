@@ -1,8 +1,27 @@
 /// Desktop GUI entrypoint (`ssh-vpn.exe`, `/SUBSYSTEM:WINDOWS`).
 /// Uses Blood structured concurrency (`scope` + `fork`) with two background actors:
-/// - Tunnel actor (manages `ssh.exe` `IoChild` + `WSAPoll` HTTP->SOCKS5 proxy + Windows proxy)
+/// - Tunnel actor (manages `ssh.exe` `IoChild` + metered HTTP/SOCKS5 `WSAPoll` reactor + Windows proxy)
 /// - IP-check actor (queries external IP through local proxy via WinHTTP / OS Schannel TLS)
+/// Includes unified titlebar with Minimize-to-Tray button beside native Minimize,
+/// EN/FA language toggle, real-time accurate config usage tracking, single-instance guard,
+/// DPAPI secret storage/askpass, and native Windows system tray.
 namespace gui
+
+priv const BLOOD_WIN_TITLEBAR_NO_F11: u32 = 0x4u32
+priv const USAGE_SAVE_INTERVAL_NS: u64 = 30_000_000_000u64
+
+pub shareable extern service GuiChromeSys {
+    fn set_titlebar(
+        title: [u8],
+        height_pt: f32,
+        flags: u32,
+        rects: [f32],
+    ) -> i32 = "vpn_gui_set_titlebar"
+}
+
+fn configure_titlebar(title: str, height_pt: f32, rects: [f32; 8]) -> bool needs { GuiChromeSys } {
+    GuiChromeSys.set_titlebar(std.bytes.of_str(title), height_pt, BLOOD_WIN_TITLEBAR_NO_F11, rects) == 0i32
+}
 
 enum TunnelCmd {
     Start { cfg: core.Config }
@@ -25,7 +44,10 @@ fn log_ui_event(logger: core.SessionLogger, ev: core.UiEvent) needs { std.sys.Fs
             } else {
                 "APP"
             }
-            let lvl = if msg.starts_with("Error:") || msg.starts_with("Tunnel failed:") || msg.starts_with("Failed") {
+            let lvl = if msg.starts_with("Error:")
+                || msg.starts_with("Tunnel failed:")
+                || msg.starts_with("Failed")
+                || msg.starts_with("Security:") {
                 "ERROR"
             } else if msg.starts_with("Warning:") {
                 "WARN"
@@ -47,6 +69,7 @@ fn log_ui_event(logger: core.SessionLogger, ev: core.UiEvent) needs { std.sys.Fs
                 logger.log("INFO", "ACCOUNT", summary)
             }
         }
+        .AccountQuota { .. } => {}
         .Ports { socks_port, http_port } => {
             logger.log("INFO", "PROXY", "SOCKS5=127.0.0.1:$socks_port HTTP=127.0.0.1:$http_port")
         }
@@ -64,12 +87,14 @@ fn run_tunnel_actor(
     cmd_rx: std.sync.Channel<TunnelCmd>,
     ssh_exe_opt: Option<str>,
     base_env: Vec<str>,
+    known_hosts_path: str,
     win_proxy: core.WinProxyManager,
     shared: std.sync.Shared<core.TunnelShared>,
+    counters: core.TrafficCounters,
     stop_ch: std.sync.Channel<u8>,
     ev_tx: std.sync.Sink<core.UiEvent>,
     logger: core.SessionLogger,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, core.WinRegistry, core.IdnaCodec, core.LocalClock, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, core.WinRegistry, core.IdnaCodec, core.SecretProtector, core.LocalClock, std.tasks.Tasks } {
     loop {
         let cmd = cmd_rx.recv() catch {
             std.sync.ChannelClosed {} => break
@@ -78,6 +103,7 @@ fn run_tunnel_actor(
             .Shutdown => break
             .Start { cfg } => {
                 core.reset_tunnel_stop(shared, stop_ch)
+                counters.reset()
                 logger.log("INFO", "APP", "Connect requested.")
                 logger.log_config_summary(cfg)
                 let ssh_copy: Option<str> = match ssh_exe_opt {
@@ -88,7 +114,18 @@ fn run_tunnel_actor(
                 for e in base_env {
                     env_copy.push(e.clone())
                 }
-                core.run_tunnel_worker(cfg, false, ssh_copy, env_copy, win_proxy, shared, stop_ch, ev_tx)
+                core.run_tunnel_worker_metered(
+                    cfg,
+                    false,
+                    ssh_copy,
+                    env_copy,
+                    win_proxy,
+                    shared,
+                    stop_ch,
+                    ev_tx,
+                    known_hosts_path,
+                    counters,
+                )
                 logger.log("INFO", "APP", "Tunnel worker exited.")
                 let _ = ev_tx.try_send(.EnableConnect)
             }
@@ -138,6 +175,47 @@ fn run_ip_actor(
     }
 }
 
+fn dispatch_tray_action(
+    act: core.TrayAction,
+    mut s: AppState,
+    hms: str,
+) -> bool {
+    let msg_opt: Option<AppMsg> = match act {
+        .None => .None
+        .Restore => .Some(.TrayRestore)
+        .ToggleConnect => .Some(.ClickConnect)
+        .TestIp => .Some(.ClickTestIp)
+        .CopyProxy => .Some(.ClickCopyProxy)
+        .OpenLogs => .Some(.ClickOpenLogs)
+        .Exit => .Some(.TrayExit)
+    }
+    if move msg_opt is .Some(m) {
+        let c = ui.Cmds.new<AppMsg>()
+        app_on(mut s, move m, mut c, hms)
+        return true
+    }
+    false
+}
+
+fn sync_tray(s: AppState, smoke: bool) needs { core.WinPlatformSys } {
+    if !smoke {
+        core.tray_set_lang(s.lang is .Fa)
+        let _ = core.tray_update(tray_state_code(s), format_tray_tooltip(s))
+    }
+}
+
+fn save_usage_quiet(usage_path: str, store: core.UsageStore, logger: core.SessionLogger) needs { std.sys.Fs, core.WinPlatformSys, core.LocalClock } {
+    let res: Result<(), core.WinError> = try {
+        core.save_usage_store(usage_path, store)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if res is .Err(e) {
+        logger.log("WARN", "USAGE", "Failed to save usage.json: ${e.message}")
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.SystemEnv,
@@ -152,21 +230,26 @@ pub fn main() -> u8 {
         core.ProxyHttpClient.Live,
         core.LocalClock.Live,
         core.IdnaCodec.Live,
+        core.SecretProtector.Live,
+        GuiChromeSys,
         ui.WindowHost,
     } {
         // Askpass fast-path when spawned by OpenSSH (`ssh.exe`) via `SSH_ASKPASS`.
+        // MUST run before SessionLogger.open and before single-instance check.
         if core.maybe_handle_askpass() {
             return 0u8
         }
 
         let restore_proxy = false
         let smoke = false
+        let start_minimized = false
         let i: u64 = 0u64
         loop {
             match std.sys.Env.arg(i) {
                 .Some(a) => {
                     if a == "--restore-proxy" { restore_proxy = true }
                     else if a == "--smoke-test-gui" { smoke = true }
+                    else if a == "--minimized" || a == "--tray" { start_minimized = true }
                     i += 1u64
                 }
                 .None => break
@@ -176,6 +259,8 @@ pub fn main() -> u8 {
         let app_dir = core.resolve_app_dir()
         let cfg_path = core.config_path_in(app_dir)
         let backup_path = core.backup_path_in(app_dir)
+        let known_hosts_path = core.known_hosts_path_in(app_dir)
+        let usage_path = core.usage_path_in(app_dir)
         let win_proxy = core.WinProxyManager.new(backup_path)
         defer win_proxy.release()
 
@@ -184,16 +269,41 @@ pub fn main() -> u8 {
             return 0u8
         }
 
+        // Single-instance guard (skip for automated smoke tests).
+        if !smoke {
+            let inst_rc = core.single_instance_acquire()
+            if inst_rc == 1i32 {
+                return 0u8
+            }
+        }
+        defer {
+            if !smoke {
+                core.single_instance_release()
+            }
+        }
+
         let logger = core.SessionLogger.open(app_dir, "gui")
         defer logger.release()
+        let _ = core.harden_logs_dir(logger.dir_path())
         logger.log("INFO", "APP", "App directory: $app_dir")
 
-        let cfg = core.load_config(cfg_path)
+        let (cfg, decrypt_failed) = core.load_config_secure(cfg_path)
+        if !cfg.password.is_empty() {
+            logger.set_redact_secret(cfg.password)
+        }
         logger.log_config_summary(cfg)
         let s = AppState.from_config(cfg)
+        s.usage_store = core.load_usage_store(usage_path)
+        if start_minimized && !smoke {
+            s.in_tray = true
+        }
 
         if logger.is_enabled() {
             s.append_log(core.format_local_hms(), "Session log: logs\\${logger.file_name()}")
+        }
+        if decrypt_failed {
+            logger.log("WARN", "CONFIG", "Saved DPAPI password could not be decrypted for this Windows user; please re-enter password.")
+            s.append_log(core.format_local_hms(), "Warning: saved password could not be decrypted; please re-enter it.")
         }
 
         // Recover proxy settings left behind if a previous session crashed.
@@ -218,6 +328,8 @@ pub fn main() -> u8 {
 
         let shared = core.TunnelShared.new()
         defer std.sync.Shared.release(move shared)
+        let counters = core.TrafficCounters.new()
+        defer counters.release()
         let stop_ch = std.sync.Channel.new<u8>(8u64)
         defer std.sync.Channel.release(move stop_ch)
 
@@ -232,6 +344,8 @@ pub fn main() -> u8 {
         defer wp_w.release()
         let sh_w = shared.share()
         defer std.sync.Shared.release(move sh_w)
+        let cnt_w = counters.share()
+        defer cnt_w.release()
         let ev_tx_t = ev_ch.sink()
         defer std.sync.Sink.release(move ev_tx_t)
         let ev_tx_i = ev_ch.sink()
@@ -241,15 +355,30 @@ pub fn main() -> u8 {
         let log_i = logger.share()
         defer log_i.release()
 
+        // Initialize native Windows system tray icon (skip during automated smoke tests).
+        if !smoke {
+            core.tray_set_lang(s.lang is .Fa)
+            let tray_ok = core.tray_init(format_tray_tooltip(s))
+            if !tray_ok {
+                logger.log("WARN", "TRAY", "Failed to initialize system tray icon.")
+            }
+        }
+        defer {
+            if !smoke {
+                core.tray_destroy()
+            }
+        }
+
         let runner = ui.app.Runner.open<u8, AppMsg>()
         runner.set_quit_policy(.Ask)
         defer runner.close()
 
         let started_ns = std.perf.now_ns()
+        let need_activate = false
 
         scope {
             let tunnel_actor = fork {
-                run_tunnel_actor(tun_cmd_ch, ssh_exe_opt, base_env, wp_w, sh_w, stop_ch, ev_tx_t, log_t)
+                run_tunnel_actor(tun_cmd_ch, ssh_exe_opt, base_env, known_hosts_path, wp_w, sh_w, cnt_w, stop_ch, ev_tx_t, log_t)
             }
             let ip_actor = fork {
                 run_ip_actor(ip_cmd_ch, ev_tx_i, log_i)
@@ -263,6 +392,7 @@ pub fn main() -> u8 {
             }
 
             loop {
+                let want_visible = !s.in_tray
                 let keep = runner.next(
                     mut s,
                     { _st, mut sh =>
@@ -270,7 +400,9 @@ pub fn main() -> u8 {
                             kind: .Standard {
                                 initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }
                                 min: .Some(ui.Size { w: WINDOW_W, h: WINDOW_H })
+                                toolbar: .Unified {}
                                 close: .Ask
+                                visible: want_visible
                             }
                             theme: .Dark
                         })
@@ -288,10 +420,57 @@ pub fn main() -> u8 {
                     },
                 )
 
-                // Lock native window non-resizable after first paint (exact parity with Tkinter resizable(False, False)).
-                if !s.window_locked && !smoke {
+                let now_ns = std.perf.now_ns()
+
+                // Lock native window non-resizable & register custom unified titlebar hit-test rects once visible.
+                if !s.window_locked && !smoke && !s.in_tray {
                     if core.lock_window_fixed(WINDOW_TITLE) {
                         s.window_locked = true
+                    }
+                }
+                if !s.titlebar_configured && !smoke && !s.in_tray {
+                    if configure_titlebar(WINDOW_TITLE, TITLEBAR_H, titlebar_client_rects()) {
+                        s.titlebar_configured = true
+                    }
+                }
+                if need_activate && !s.in_tray && !smoke {
+                    let _ = core.activate_window(WINDOW_TITLE)
+                    need_activate = false
+                }
+
+                // Sample live byte-accurate traffic counters and persist periodically.
+                let (live_tx, live_rx) = counters.snapshot()
+                let traffic_changed = update_live_traffic(mut s, live_tx, live_rx, now_ns)
+                let timers_changed = tick_ui_timers(mut s, now_ns)
+                if s.tunnel_state is .Connected {
+                    if s.last_usage_save_ns == 0u64 {
+                        s.last_usage_save_ns = now_ns
+                    } else if now_ns >= s.last_usage_save_ns && (now_ns - s.last_usage_save_ns) >= USAGE_SAVE_INTERVAL_NS {
+                        s.last_usage_save_ns = now_ns
+                        if flush_session_usage(mut s) {
+                            save_usage_quiet(usage_path, s.usage_store, logger)
+                        }
+                    }
+                }
+                if traffic_changed || timers_changed {
+                    runner.invalidate_all()
+                }
+
+                // Poll system tray clicks/menu commands and second-instance restore messages.
+                if !smoke {
+                    let hms_t = core.format_local_hms()
+                    let tray_changed = false
+                    loop {
+                        let ta = core.tray_poll_action()
+                        if ta is .None {
+                            break
+                        }
+                        if dispatch_tray_action(ta, mut s, hms_t) {
+                            tray_changed = true
+                        }
+                    }
+                    if tray_changed {
+                        runner.invalidate_all()
                     }
                 }
 
@@ -300,9 +479,26 @@ pub fn main() -> u8 {
                 let drained = ev_ch.drain(mut batch)
                 if drained > 0u64 {
                     let hms = core.format_local_hms()
+                    let tray_dirty = false
+                    let usage_dirty = false
                     for ev in batch {
                         log_ui_event(logger, ev)
-                        apply_ui_event(mut s, ev, hms)
+                        match ev {
+                            .Status { state: .Disconnected, .. } => {
+                                tray_dirty = true
+                                usage_dirty = true
+                            }
+                            .Status { .. } | .IpResult { .. } | .IpError { .. } => { tray_dirty = true }
+                            .AccountQuota { .. } => { usage_dirty = true }
+                            _ => {}
+                        }
+                        apply_ui_event(mut s, ev, hms, now_ns)
+                    }
+                    if usage_dirty {
+                        save_usage_quiet(usage_path, s.usage_store, logger)
+                    }
+                    if tray_dirty {
+                        sync_tray(s, smoke)
                     }
                     runner.invalidate_all()
                 }
@@ -313,17 +509,38 @@ pub fn main() -> u8 {
                 for act in actions {
                     match act {
                         .SaveAndConnect { cfg } => {
-                            let saved = try {
-                                core.save_config(cfg_path, cfg)?
-                                true
+                            let _ = flush_session_usage(mut s)
+                            logger.set_redact_secret(cfg.password)
+                            let save_res: Result<(), core.WinError> = try {
+                                core.save_config_secure(cfg_path, cfg)?
+                                .Ok(())
                             } catch {
-                                std.sys.IoError { .. } => false
+                                e => .Err(e)
                             }
-                            if !saved {
-                                logger.log("WARN", "CONFIG", "Failed to save config.json")
-                                s.append_log(core.format_local_hms(), "Warning: failed to save config.json")
+                            match save_res {
+                                .Ok(()) => {}
+                                .Err(e) => {
+                                    logger.log("WARN", "CONFIG", "Failed to save encrypted config.json: ${e.message}")
+                                    s.append_log(core.format_local_hms(), "Warning: failed to save encrypted config.json")
+                                }
                             }
+                            s.last_usage_save_ns = now_ns
                             let _ = tun_cmd_ch.try_send(.Start { cfg: core.Config.clone_owned(cfg) })
+                        }
+                        .SavePrefs { language } => {
+                            let disk_cfg = core.load_config(cfg_path)
+                            disk_cfg.language = language.clone()
+                            let save_res: Result<(), core.WinError> = try {
+                                core.save_config_secure(cfg_path, disk_cfg)?
+                                .Ok(())
+                            } catch {
+                                e => .Err(e)
+                            }
+                            if save_res is .Err(e) {
+                                logger.log("WARN", "CONFIG", "Failed to save language preference: ${e.message}")
+                            }
+                            sync_tray(s, smoke)
+                            runner.invalidate_all()
                         }
                         .Disconnect => {
                             logger.log("INFO", "APP", "Disconnect requested by user.")
@@ -343,9 +560,37 @@ pub fn main() -> u8 {
                                 s.append_log(core.format_local_hms(), "Logs folder: $dir")
                             }
                         }
+                        .HideToTray { show_balloon } => {
+                            sync_tray(s, smoke)
+                            if !smoke && show_balloon {
+                                let _ = core.tray_balloon(
+                                    "Minimal SSH VPN",
+                                    tr_tray_balloon_body(s.lang),
+                                )
+                            }
+                            logger.log("INFO", "TRAY", "Window hidden to system tray.")
+                            runner.invalidate_all()
+                        }
+                        .RestoreFromTray => {
+                            need_activate = true
+                            logger.log("INFO", "TRAY", "Window restored from system tray.")
+                            runner.invalidate_all()
+                        }
+                        .CopyText { label, text } => {
+                            if core.clipboard_set_text(text) {
+                                s.show_toast("Copied $label!", now_ns)
+                                runner.invalidate_all()
+                            } else {
+                                s.append_log(core.format_local_hms(), "Warning: failed to copy $label to clipboard.")
+                                runner.invalidate_all()
+                            }
+                        }
                         .QuitClean => {
                             quitting = true
                             logger.log("INFO", "APP", "Window close / quit requested.")
+                            if flush_session_usage(mut s) {
+                                save_usage_quiet(usage_path, s.usage_store, logger)
+                            }
                             core.signal_tunnel_stop(shared, stop_ch)
                             let _ = tun_cmd_ch.try_send(.Shutdown)
                             let _ = ip_cmd_ch.try_send(.Shutdown)
@@ -358,6 +603,13 @@ pub fn main() -> u8 {
                     break
                 }
             }
+        }
+
+        // Persist any final session byte delta before exiting.
+        let (final_tx, final_rx) = counters.snapshot()
+        let _ = update_live_traffic(mut s, final_tx, final_rx, std.perf.now_ns())
+        if flush_session_usage(mut s) {
+            save_usage_quiet(usage_path, s.usage_store, logger)
         }
 
         // Final safety net: guarantee Windows system proxy is restored before process exit.

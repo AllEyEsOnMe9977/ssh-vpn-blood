@@ -16,14 +16,21 @@ pub enum UiEvent {
     Log { msg: str }
     Status { state: TunnelState, label: str }
     Account { summary: str }
+    AccountQuota { used_bytes: Option<u64>, total_bytes: Option<u64>, days_left: Option<u64> }
     Ports { socks_port: u16, http_port: u16 }
     IpResult { value: str }
     IpError { msg: str }
     EnableConnect
 }
 
-/// Locate Windows built-in `ssh.exe` from `PATH`, falling back to `System32\OpenSSH\ssh.exe`.
+/// Locate trusted Windows built-in `ssh.exe` FIRST (`System32\OpenSSH\ssh.exe`) to prevent PATH hijacking,
+/// falling back to `PATH` only if the system binary is missing.
 pub fn find_ssh_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let system_ssh = "C:\\WINDOWS\\System32\\OpenSSH\\ssh.exe"
+    let sys_exists = std.sys.Fs.exists(system_ssh) catch { std.sys.IoError { .. } => false }
+    if sys_exists {
+        return .Some(system_ssh.clone())
+    }
     if std.sys.Env.var("PATH") is .Some(path_env) {
         let parts = path_env.split(";")
         for dir in parts {
@@ -36,28 +43,43 @@ pub fn find_ssh_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
             }
         }
     }
-    let fallback = "C:\\WINDOWS\\System32\\OpenSSH\\ssh.exe"
-    let exists = std.sys.Fs.exists(fallback) catch { std.sys.IoError { .. } => false }
-    if exists {
-        return .Some(fallback.clone())
-    }
     .None
 }
 
-/// Build the exact OpenSSH argument list matching `ssh_vpn.py:_spawn_ssh`.
-pub fn build_ssh_args(cfg: Config, socks_port: u16) -> Vec<str> {
+/// Build hardened OpenSSH argument list:
+/// isolates from user `~/.ssh/config`, disables agent/X11/local-command/ControlMaster,
+/// optionally enforces TOFU host-key verification via app-private `known_hosts`,
+/// and terminates options with `--` before `user@host`.
+pub fn build_ssh_args(cfg: Config, socks_port: u16, known_hosts_path: str = "") -> Vec<str> {
     let host = sanitize_host(cfg.host)
     let user = sanitize_credential(cfg.username)
+    let use_tofu = cfg.verify_host_key && !known_hosts_path.is_empty()
+    let strict_opt = if use_tofu { "StrictHostKeyChecking=accept-new" } else { "StrictHostKeyChecking=no" }
+    let kh_opt = if use_tofu { "UserKnownHostsFile=$known_hosts_path" } else { "UserKnownHostsFile=NUL" }
     [
         "-N",
+        "-F",
+        "NUL",
         "-D",
         "127.0.0.1:$socks_port",
         "-p",
         "${cfg.port}",
         "-o",
-        "StrictHostKeyChecking=no",
+        strict_opt,
         "-o",
-        "UserKnownHostsFile=NUL",
+        kh_opt,
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "IdentitiesOnly=yes",
         "-o",
         "ServerAliveInterval=15",
         "-o",
@@ -74,6 +96,7 @@ pub fn build_ssh_args(cfg: Config, socks_port: u16) -> Vec<str> {
         "PubkeyAuthentication=no",
         "-o",
         "PreferredAuthentications=password,keyboard-interactive",
+        "--",
         "$user@$host",
     ]
 }
@@ -84,6 +107,7 @@ priv fn should_skip_env_key(key: str) -> bool {
         || up == "SSH_ASKPASS_REQUIRE"
         || up == "DISPLAY"
         || up == "SSH_VPN_PASS"
+        || up == "SSH_VPN_PASS_DPAPI"
         || up == "SSH_VPN_ASKPASS_MODE"
 }
 
@@ -106,13 +130,40 @@ pub fn build_base_env(askpass_exe: str) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-priv fn clone_env_with_password(base_env: Vec<str>, password: str) -> Vec<str> {
+priv fn clone_env_with_password(base_env: Vec<str>, password: str) -> Vec<str> needs { SecretProtector } {
     let out: Vec<str> = []
     for entry in base_env {
         out.push(entry.clone())
     }
-    out.push("SSH_VPN_PASS=$password")
+    let prot: Result<str, WinError> = try {
+        .Ok(SecretProtector.protect(password)?)
+    } catch {
+        e => .Err(e)
+    }
+    match prot {
+        .Ok(enc) => {
+            if enc.starts_with(DPAPI_PREFIX) {
+                let b64 = enc[DPAPI_PREFIX.len()..enc.len()]
+                out.push("SSH_VPN_PASS_DPAPI=$b64")
+            } else {
+                out.push("SSH_VPN_PASS=$password")
+            }
+        }
+        .Err(_) => {
+            out.push("SSH_VPN_PASS=$password")
+        }
+    }
     out
+}
+
+priv fn reconnect_delay_secs(attempt: u64) -> u64 {
+    match attempt {
+        0u64 => 3u64
+        1u64 => 5u64
+        2u64 => 10u64
+        3u64 => 15u64
+        _ => 30u64
+    }
 }
 
 priv fn emit_event(tx: std.sync.Sink<UiEvent>, move ev: UiEvent) {
@@ -145,6 +196,11 @@ priv fn drain_stderr_lines(
         if is_permanently_added_warning(line) { continue }
         if parse_account_banner(mut acct, line) is .Some(summary) {
             emit_event(tx, .Account { summary })
+            emit_event(tx, .AccountQuota {
+                used_bytes: acct.used_bytes,
+                total_bytes: acct.total_bytes,
+                days_left: acct.days_left,
+            })
         }
         if !verbose && is_channel_open_failed(line) { continue }
         if last_lines.len() >= 25u64 {
@@ -168,6 +224,11 @@ priv fn flush_remaining_stderr(
     if line.is_empty() || is_permanently_added_warning(line) { return }
     if parse_account_banner(mut acct, line) is .Some(summary) {
         emit_event(tx, .Account { summary })
+        emit_event(tx, .AccountQuota {
+            used_bytes: acct.used_bytes,
+            total_bytes: acct.total_bytes,
+            days_left: acct.days_left,
+        })
     }
     if !verbose && is_channel_open_failed(line) { return }
     if last_lines.len() >= 25u64 {
@@ -246,7 +307,24 @@ pub fn wait_stop_or_sleep(
     shared.with({ st => st.stop_requested.load(.Acquire) })
 }
 
-/// Main supervisor loop executed on a background worker thread.
+priv fn pick_internal_socks_port(active_socks: u16, active_http: u16) -> u16 needs { std.sys.Net } fails { PortError } {
+    let base: u16 = if active_http < 65000u16 {
+        active_http + 100u16
+    } else {
+        20908u16
+    }
+    let start: u64 = base.to_u64()
+    for offset in 0u64..101u64 {
+        let cand_u64 = start + offset
+        if cand_u64 > 65535u64 { break }
+        let cand = cand_u64.to_u16()
+        if cand == active_socks || cand == active_http { continue }
+        if is_port_free(cand) { return cand }
+    }
+    fail PortError { message: "No free internal SOCKS5 port found." }
+}
+
+/// Default wrapper without external traffic counters (still supports all security features).
 pub fn run_tunnel_worker(
     cfg: Config,
     verbose: bool,
@@ -256,7 +334,42 @@ pub fn run_tunnel_worker(
     shared: std.sync.Shared<TunnelShared>,
     stop_ch: std.sync.Channel<u8>,
     tx: std.sync.Sink<UiEvent>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, WinRegistry, IdnaCodec, std.tasks.Tasks } {
+    known_hosts_path: str = "",
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, WinRegistry, IdnaCodec, SecretProtector, std.tasks.Tasks } {
+    let dummy = TrafficCounters.new()
+    defer dummy.release()
+    run_tunnel_worker_inner(cfg, verbose, ssh_exe_opt, base_env, win_proxy, shared, stop_ch, tx, known_hosts_path, false, dummy)
+}
+
+/// Main supervisor loop with live byte-accurate metering across BOTH HTTP proxy AND direct SOCKS5.
+pub fn run_tunnel_worker_metered(
+    cfg: Config,
+    verbose: bool,
+    ssh_exe_opt: Option<str>,
+    base_env: Vec<str>,
+    win_proxy: WinProxyManager,
+    shared: std.sync.Shared<TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+    tx: std.sync.Sink<UiEvent>,
+    known_hosts_path: str,
+    counters: TrafficCounters,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, WinRegistry, IdnaCodec, SecretProtector, std.tasks.Tasks } {
+    run_tunnel_worker_inner(cfg, verbose, ssh_exe_opt, base_env, win_proxy, shared, stop_ch, tx, known_hosts_path, true, counters)
+}
+
+priv fn run_tunnel_worker_inner(
+    cfg: Config,
+    verbose: bool,
+    ssh_exe_opt: Option<str>,
+    base_env: Vec<str>,
+    win_proxy: WinProxyManager,
+    shared: std.sync.Shared<TunnelShared>,
+    stop_ch: std.sync.Channel<u8>,
+    tx: std.sync.Sink<UiEvent>,
+    known_hosts_path: str,
+    use_metered_socks: bool,
+    counters: TrafficCounters,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, WinRegistry, IdnaCodec, SecretProtector, std.tasks.Tasks } {
     defer {
         shared.with() { st =>
             st.connected.store(false, .Release)
@@ -265,6 +378,7 @@ pub fn run_tunnel_worker(
     }
 
     let emitted_disconnected = false
+    let retry_attempt: u64 = 0u64
     let host = sanitize_host(cfg.host)
     let port = cfg.port
     let username = sanitize_credential(cfg.username)
@@ -308,6 +422,26 @@ pub fn run_tunnel_worker(
                 break
             }
         }
+        // When traffic counters are attached, bind OpenSSH to a private internal port so our reactor
+        // meters BOTH HTTP-proxy AND direct SOCKS5 traffic with 100% byte accuracy.
+        let ssh_socks_port: u16 = if use_metered_socks {
+            let int_res: Result<u16, PortError> = try {
+                .Ok(pick_internal_socks_port(active_socks, active_http)?)
+            } catch {
+                e => .Err(e)
+            }
+            match int_res {
+                .Ok(p) => p
+                .Err(e) => {
+                    emit_event(tx, .Log { msg: "Error: ${e.message}" })
+                    emit_event(tx, .Status { state: .Disconnected, label: "Error: ${e.message}" })
+                    emitted_disconnected = true
+                    break
+                }
+            }
+        } else {
+            active_socks
+        }
 
         if active_socks != cfg.socks_port {
             emit_event(tx, .Log { msg: "Port ${cfg.socks_port} is in use by another app; using $active_socks instead." })
@@ -333,7 +467,7 @@ pub fn run_tunnel_worker(
         }
 
         let cmd = std.sys.command(ssh_exe)
-        for a in build_ssh_args(cfg, active_socks) {
+        for a in build_ssh_args(cfg, ssh_socks_port, known_hosts_path) {
             std.sys.arg(mut cmd, a)
         }
         cmd.env = .Some(clone_env_with_password(base_env, password))
@@ -378,7 +512,7 @@ pub fn run_tunnel_worker(
                 exit_code_opt = .Some(ec)
                 break
             }
-            if is_port_open(active_socks, 350u64) {
+            if is_port_open(ssh_socks_port, 350u64) {
                 if wait_stop_or_sleep(shared, stop_ch, 150u64) {
                     break
                 }
@@ -417,13 +551,21 @@ pub fn run_tunnel_worker(
             emit_event(tx, .Log { msg: "Tunnel failed: $detail" })
             std.sys.IoChild.abort(move ch)
 
+            if is_host_key_mismatch(last_lines) {
+                emit_event(tx, .Log { msg: "Security: SSH host key changed! Auto-reconnect halted. Verify server fingerprint before clearing known_hosts." })
+                emit_event(tx, .Status { state: .Disconnected, label: "Security: host key changed!" })
+                emitted_disconnected = true
+                break
+            }
             if is_auth_failure(last_lines) || !cfg.auto_reconnect {
                 emit_event(tx, .Status { state: .Disconnected, label: "Failed: $detail" })
                 emitted_disconnected = true
                 break
             }
-            emit_event(tx, .Status { state: .Connecting, label: "Reconnecting in 3s..." })
-            let _ = wait_stop_or_sleep(shared, stop_ch, 3_000u64)
+            let delay_s = reconnect_delay_secs(retry_attempt)
+            retry_attempt += 1u64
+            emit_event(tx, .Status { state: .Connecting, label: "Reconnecting in ${delay_s}s..." })
+            let _ = wait_stop_or_sleep(shared, stop_ch, delay_s * 1_000u64)
             continue
         }
 
@@ -436,9 +578,21 @@ pub fn run_tunnel_worker(
         let ps_w = proxy_stop.share()
         let ws_w = waker_slot.share()
         let rt_w = ready_ch.sink()
+        let tx_c_w = counters.tx.share()
+        let rx_c_w = counters.rx.share()
+        let relay_public_socks: u16 = if use_metered_socks { active_socks } else { 0u16 }
         scope {
             let proxy_task = fork {
-                run_proxy_reactor(active_http, active_socks, ps_w, rt_w, ws_w)
+                run_proxy_reactor_metered(
+                    active_http,
+                    ssh_socks_port,
+                    ps_w,
+                    rt_w,
+                    ws_w,
+                    relay_public_socks,
+                    tx_c_w,
+                    rx_c_w,
+                )
             }
 
             let wait_res = ready_ch.recv_timeout(5_000_000_000u64)
@@ -465,6 +619,7 @@ pub fn run_tunnel_worker(
                     }
                 }
 
+                retry_attempt = 0u64
                 shared.with() { st => st.connected.store(true, .Release) }
                 emit_event(tx, .Status { state: .Connected, label: "Connected" })
 
@@ -487,6 +642,8 @@ pub fn run_tunnel_worker(
             let _ = std.tasks.Task.join_ok(move proxy_task)
         }
         std.sync.Sink.release(move rt_w)
+        std.sync.Shared.release_atomic(move tx_c_w)
+        std.sync.Shared.release_atomic(move rx_c_w)
         std.sync.Shared.release_atomic(move ps_w)
         std.sync.Shared.release_mutex_with(move ws_w) { move opt =>
             if move opt is .Some(w) { w.release() }
@@ -520,14 +677,22 @@ pub fn run_tunnel_worker(
         }
         emit_event(tx, .Log { msg: "SSH process exited (code $rc_text)." })
 
+        if is_host_key_mismatch(last_lines) {
+            emit_event(tx, .Log { msg: "Security: SSH host key changed! Auto-reconnect halted." })
+            emit_event(tx, .Status { state: .Disconnected, label: "Security: host key changed!" })
+            emitted_disconnected = true
+            break
+        }
         if !cfg.auto_reconnect {
             emit_event(tx, .Status { state: .Disconnected, label: "Disconnected (code $rc_text)" })
             emitted_disconnected = true
             break
         }
-        emit_event(tx, .Status { state: .Connecting, label: "Connection lost. Reconnecting in 3s..." })
-        emit_event(tx, .Log { msg: "Reconnecting in 3 seconds..." })
-        let _ = wait_stop_or_sleep(shared, stop_ch, 3_000u64)
+        let delay_s = reconnect_delay_secs(retry_attempt)
+        retry_attempt += 1u64
+        emit_event(tx, .Status { state: .Connecting, label: "Connection lost. Reconnecting in ${delay_s}s..." })
+        emit_event(tx, .Log { msg: "Reconnecting in $delay_s seconds..." })
+        let _ = wait_stop_or_sleep(shared, stop_ch, delay_s * 1_000u64)
     }
 
     let stopped_by_user = shared.with({ st => st.stop_requested.load(.Acquire) })

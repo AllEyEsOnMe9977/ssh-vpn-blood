@@ -80,6 +80,46 @@ int32_t vpn_write_stdout_raw(const uint8_t *buf, uint64_t len);
 // Lock a top-level window owned by the current process matching title_utf8 to non-resizable (removes WS_THICKFRAME | WS_MAXIMIZEBOX).
 int32_t vpn_lock_window_fixed(const uint8_t *title_utf8, uint64_t title_len);
 
+// DPAPI secret protection (current-user scope, CRYPTPROTECT_UI_FORBIDDEN, app-specific entropy).
+// Returns 0 on success, -3 if out_cap is too small, or negative Win32 error code on failure.
+int32_t vpn_dpapi_protect(
+    const uint8_t *plain, uint64_t plain_len,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+);
+
+int32_t vpn_dpapi_unprotect(
+    const uint8_t *cipher, uint64_t cipher_len,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+);
+
+// Restrict a file or directory DACL to current user + LocalSystem only (protected DACL).
+int32_t vpn_restrict_path_owner_only(const uint8_t *path_utf8, uint64_t path_len);
+
+// Write UTF-8 text to the Windows clipboard as CF_UNICODETEXT.
+int32_t vpn_clipboard_set_text(const uint8_t *text_utf8, uint64_t text_len);
+
+// Single-instance mutex guard. Returns 0 if acquired, 1 if another instance was signaled to restore, <0 on error.
+int32_t vpn_single_instance_acquire(void);
+void vpn_single_instance_release(void);
+
+// Show/restore and bring to foreground a top-level window owned by this process matching title_utf8.
+int32_t vpn_activate_window(const uint8_t *title_utf8, uint64_t title_len);
+
+// Native Windows system tray icon (Shell_NotifyIconW).
+// state: 0 = Disconnected, 1 = Connecting, 2 = Connected
+// action: 0 = None, 1 = Restore, 2 = ToggleConnect, 3 = TestIp, 4 = CopyProxy, 5 = OpenLogs, 6 = Exit
+int32_t vpn_tray_init(const uint8_t *tooltip_utf8, uint64_t tooltip_len);
+int32_t vpn_tray_update(uint32_t state, const uint8_t *tooltip_utf8, uint64_t tooltip_len);
+int32_t vpn_tray_set_lang(uint32_t is_persian);
+int32_t vpn_tray_balloon(
+    const uint8_t *title_utf8, uint64_t title_len,
+    const uint8_t *body_utf8, uint64_t body_len
+);
+uint32_t vpn_tray_poll_action(void);
+void vpn_tray_destroy(void);
+
 #ifdef __cplusplus
 }
 #endif

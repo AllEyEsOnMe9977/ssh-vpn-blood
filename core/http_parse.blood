@@ -244,6 +244,30 @@ priv fn split_absolute_url(target: str) -> Option<(str, u16, str)> fails { HttpP
     .Some((host, port, path))
 }
 
+priv fn is_valid_http_method(method: str) -> bool {
+    if method.is_empty() || method.len() > 24u64 {
+        return false
+    }
+    for i in 0u64..method.len() {
+        let b = method.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_unsafe_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
 /// Parse complete HTTP request headers (excluding trailing `\r\n\r\n` bytes).
 pub fn parse_http_head(raw_head_without_delim: [u8]) -> ParsedProxyRequest fails { HttpParseError } {
     let header_text = std.text.from_windows_1252(raw_head_without_delim)
@@ -252,9 +276,18 @@ pub fn parse_http_head(raw_head_without_delim: [u8]) -> ParsedProxyRequest fails
         fail HttpParseError { status: "400 Bad Request", message: "Empty request" }
     }
     let (method, target, version) = parse_request_line(lines[0u64])?
+    if !is_valid_http_method(method) {
+        fail HttpParseError { status: "400 Bad Request", message: "Invalid HTTP method" }
+    }
+    if !version.starts_with("HTTP/1.") {
+        fail HttpParseError { status: "400 Bad Request", message: "Unsupported HTTP version" }
+    }
+    if has_unsafe_ctrl(target) {
+        fail HttpParseError { status: "400 Bad Request", message: "Control characters in request target" }
+    }
     if std.text.ascii_lower_str(method) == "connect" {
         let (dest_host, dest_port) = parse_host_port(target, 443u16)?
-        if dest_host.is_empty() {
+        if dest_host.is_empty() || has_unsafe_ctrl(dest_host) {
             fail HttpParseError { status: "400 Bad Request", message: "Missing CONNECT host" }
         }
         if is_non_routable_probe(dest_host) {
@@ -291,7 +324,7 @@ pub fn parse_http_head(raw_head_without_delim: [u8]) -> ParsedProxyRequest fails
         path = if target.starts_with("/") { target.clone() } else { "/$target" }
     }
 
-    if dest_host.is_empty() {
+    if dest_host.is_empty() || has_unsafe_ctrl(dest_host) || has_unsafe_ctrl(path) {
         fail HttpParseError { status: "400 Bad Request", message: "Missing destination host" }
     }
     if is_non_routable_probe(dest_host) {
@@ -307,7 +340,9 @@ pub fn parse_http_head(raw_head_without_delim: [u8]) -> ParsedProxyRequest fails
     for i in 1u64..lines.len() {
         let line = lines[i]
         let low = std.text.ascii_lower_str(line)
-        if low.starts_with("proxy-connection:") || low.starts_with("proxy-authorization:") {
+        if low.starts_with("proxy-connection:")
+            || low.starts_with("proxy-authorization:")
+            || low.starts_with("proxy-authenticate:") {
             continue
         }
         if low.starts_with("connection:") {

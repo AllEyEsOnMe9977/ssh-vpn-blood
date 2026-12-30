@@ -115,7 +115,7 @@ Name: "{group}\Uninstall Minimal SSH VPN"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Minimal SSH VPN"; Filename: "{app}\ssh-vpn.exe"; Components: gui; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MinimalSshVpn"; ValueData: """{app}\ssh-vpn.exe"""; Tasks: startup; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MinimalSshVpn"; ValueData: """{app}\ssh-vpn.exe"" --minimized"; Tasks: startup; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "{#MyAppRegKey}"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "{#MyAppRegKey}"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
 

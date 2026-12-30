@@ -13,6 +13,18 @@ pub struct Config {
     pub http_port: u16 = 10909u16
     pub set_system_proxy: bool = true
     pub auto_reconnect: bool = true
+    pub minimize_to_tray: bool = true
+    pub verify_host_key: bool = false
+    pub language: str = "en"
+}
+
+pub fn normalize_language(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "fa" || low == "fa-ir" || low == "persian" {
+        "fa"
+    } else {
+        "en"
+    }
 }
 
 pub fn Config.defaults() -> Config {
@@ -29,6 +41,9 @@ pub fn Config.clone_owned(c: Config) -> Config {
         http_port: c.http_port
         set_system_proxy: c.set_system_proxy
         auto_reconnect: c.auto_reconnect
+        minimize_to_tray: c.minimize_to_tray
+        verify_host_key: c.verify_host_key
+        language: normalize_language(c.language)
     }
 }
 
@@ -118,7 +133,28 @@ priv fn parse_port_strict(text: str) -> u16 fails { ConfigError } {
     n.to_u16()
 }
 
-/// Validate form strings and produce a sanitized `Config` matching `ssh_vpn.py:_collect_config`.
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_whitespace_or_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate form strings and produce a sanitized `Config` matching `ssh_vpn.py:_collect_config`,
+/// with argument-injection and local port collision checks.
 pub fn validate_config_fields(
     raw_host: str,
     raw_port: str,
@@ -128,6 +164,9 @@ pub fn validate_config_fields(
     raw_http: str,
     set_system_proxy: bool,
     auto_reconnect: bool,
+    minimize_to_tray: bool = true,
+    verify_host_key: bool = false,
+    language: str = "en",
 ) -> Config fails { ConfigError } {
     let host = sanitize_host(raw_host)
     let username = sanitize_credential(raw_user)
@@ -138,8 +177,26 @@ pub fn validate_config_fields(
     if host.is_empty() {
         fail ConfigError { message: "Host is required." }
     }
+    if host.starts_with("-") {
+        fail ConfigError { message: "Host cannot start with '-'." }
+    }
+    if has_whitespace_or_ctrl(host) {
+        fail ConfigError { message: "Host cannot contain spaces or control characters." }
+    }
+    if host.len() > 253u64 {
+        fail ConfigError { message: "Host is too long (max 253 characters)." }
+    }
     if username.is_empty() || password.is_empty() {
         fail ConfigError { message: "Username and Password are required." }
+    }
+    if username.starts_with("-") {
+        fail ConfigError { message: "Username cannot start with '-'." }
+    }
+    if has_control_char(username) {
+        fail ConfigError { message: "Username cannot contain control characters." }
+    }
+    if socks_port == http_port {
+        fail ConfigError { message: "Local SOCKS5 and HTTP ports must be different." }
     }
     Config {
         host,
@@ -150,6 +207,9 @@ pub fn validate_config_fields(
         http_port,
         set_system_proxy,
         auto_reconnect,
+        minimize_to_tray,
+        verify_host_key,
+        language: normalize_language(language),
     }
 }
 
@@ -190,6 +250,12 @@ pub fn parse_config_json(text: str) -> Config {
     if sp is .Some(v) { cfg.set_system_proxy = v }
     let ar = try { cur.opt_bool("auto_reconnect")? } catch { std.json.Bad { .. } => .None }
     if ar is .Some(v) { cfg.auto_reconnect = v }
+    let mt = try { cur.opt_bool("minimize_to_tray")? } catch { std.json.Bad { .. } => .None }
+    if mt is .Some(v) { cfg.minimize_to_tray = v }
+    let vh = try { cur.opt_bool("verify_host_key")? } catch { std.json.Bad { .. } => .None }
+    if vh is .Some(v) { cfg.verify_host_key = v }
+    let lg = try { cur.opt_str("language")? } catch { std.json.Bad { .. } => .None }
+    if lg is .Some(v) { cfg.language = normalize_language(v) }
     cfg
 }
 
@@ -204,6 +270,9 @@ pub fn encode_config_json(cfg: Config) -> str {
         http_port: cfg.http_port
         set_system_proxy: cfg.set_system_proxy
         auto_reconnect: cfg.auto_reconnect
+        minimize_to_tray: cfg.minimize_to_tray
+        verify_host_key: cfg.verify_host_key
+        language: normalize_language(cfg.language)
     }
     let raw = std.json.encode<Config>(clean)
     let pretty = std.json.format_pretty_with(raw, std.json.PrettyOptions { indent: 2u64 }) catch { std.json.Bad { .. } => raw }
@@ -230,6 +299,49 @@ pub fn save_config(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.
     std.sys.write_text(path, encode_config_json(cfg))?
 }
 
+/// Load `config.json` and transparently decrypt any `dpapi:`-protected password via `SecretProtector`.
+/// Returns `(config, decrypt_failed)`. If DPAPI decryption fails (e.g., file copied from another Windows user),
+/// `password` is cleared and `decrypt_failed` is `true` so callers can notify the user cleanly.
+pub fn load_config_secure(path: str) -> (Config, bool) needs { std.sys.Fs, SecretProtector } {
+    let cfg = load_config(path)
+    if !is_protected_secret(cfg.password) {
+        return (cfg, false)
+    }
+    let dec: Result<str, WinError> = try {
+        .Ok(SecretProtector.unprotect(cfg.password)?)
+    } catch {
+        e => .Err(e)
+    }
+    match dec {
+        .Ok(plain) => {
+            cfg.password = sanitize_credential(plain)
+            (cfg, false)
+        }
+        .Err(_) => {
+            cfg.password = ""
+            (cfg, true)
+        }
+    }
+}
+
+/// Encrypt the password with `SecretProtector` (DPAPI), write `config.json` atomically,
+/// and restrict the file DACL to the current Windows user + LocalSystem.
+pub fn save_config_secure(
+    path: str,
+    cfg: Config,
+) needs { std.sys.Fs, SecretProtector, WinPlatformSys } fails { WinError } {
+    let to_save = Config.clone_owned(cfg)
+    if !to_save.password.is_empty() && !is_protected_secret(to_save.password) {
+        let enc = SecretProtector.protect(to_save.password)?
+        to_save.password = enc
+    }
+    let encoded = encode_config_json(to_save)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { path: p, .. } => fail WinError { code: -1i32, message: "Failed to save config $p" }
+    }
+    let _ = restrict_path_owner_only(path)
+}
+
 pub fn host_join(base: str, child: str) -> str {
     std.path.join_in(std.path.host_flavor(), base, child)
 }
@@ -251,4 +363,12 @@ pub fn config_path_in(dir: str) -> str {
 
 pub fn backup_path_in(dir: str) -> str {
     host_join(dir, "proxy_backup.json")
+}
+
+pub fn known_hosts_path_in(dir: str) -> str {
+    host_join(dir, "known_hosts")
+}
+
+pub fn usage_path_in(dir: str) -> str {
+    host_join(dir, "usage.json")
 }

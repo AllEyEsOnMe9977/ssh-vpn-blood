@@ -457,3 +457,133 @@ test "ProxyHttpClient.Live WinHTTP GET and HTTPS CONNECT route through run_proxy
         }
     }
 }
+
+test "run_proxy_reactor blocks loopback self-loop and SOCKS5 port SSRF with 403 Forbidden" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, IdnaPassthrough } {
+        let listen_opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16i32 }
+        let socks_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts)?
+        defer std.sys.Net.close_quiet(move socks_l)
+        let socks_port = std.sys.Net.local_port(socks_l)?
+        let http_port = pick_free_port(18960u16, .Some(socks_port))?
+
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        let waker_slot = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+        defer std.sync.Shared.release_mutex_with(move waker_slot) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let ready_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let ps_w = stop_flag.share()
+        defer std.sync.Shared.release_atomic(move ps_w)
+        let ws_w = waker_slot.share()
+        defer std.sync.Shared.release_mutex_with(move ws_w) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let rt_w = ready_ch.sink()
+        defer std.sync.Sink.release(move rt_w)
+
+        scope {
+            let proxy_task = fork { run_proxy_reactor(http_port, socks_port, ps_w, rt_w, ws_w) }
+            defer {
+                signal_proxy_stop(stop_flag, waker_slot)
+                let _ = std.tasks.Task.join_ok(move proxy_task)
+            }
+
+            let started = ready_ch.recv_timeout(5_000_000_000u64)
+            assert started is .Ok(.Ok(()))
+
+            let targets = [http_port, socks_port]
+            for tp in targets {
+                let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(http_port), .None)?
+                defer std.sys.Net.close_quiet(move cfd)
+                let req = "CONNECT 127.0.0.1:$tp HTTP/1.1\r\nHost: 127.0.0.1:$tp\r\n\r\n"
+                std.sys.Net.send(cfd, std.bytes.of_str(req))?
+                let resp = std.bytes.Bytes.new()
+                net_read_all(cfd, mut resp)?
+                let resp_str = std.text.from_utf8_lossy(resp.view_of())
+                assert resp_str.starts_with("HTTP/1.1 403 Forbidden")
+            }
+        }
+    }
+}
+
+priv fn run_echo_server_once(listener: std.os.Fd) needs { std.sys.Net } {
+    let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.new()
+    let _ = try { net_read_exact(conn, mut buf, 10u64)? } catch { std.sys.IoError { .. } => false }
+    let reply = std.bytes.of_str("REPLY_20_BYTES_EXACT")
+    let _ = try { std.sys.Net.send(conn, reply)? } catch { std.sys.IoError { .. } => () }
+}
+
+test "run_proxy_reactor meters exact raw SOCKS5 bytes and ignores loopback bypass traffic" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, IdnaPassthrough } {
+        let listen_opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 16i32 }
+        let echo_l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts)?
+        defer std.sys.Net.close_quiet(move echo_l)
+        let echo_port = std.sys.Net.local_port(echo_l)?
+        let http_port = pick_free_port(18975u16, .Some(echo_port))?
+        let pub_socks = pick_free_port(18985u16, .Some(http_port))?
+
+        let counters = TrafficCounters.new()
+        defer counters.release()
+        let tx_c = counters.tx.share()
+        defer std.sync.Shared.release_atomic(move tx_c)
+        let rx_c = counters.rx.share()
+        defer std.sync.Shared.release_atomic(move rx_c)
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        let waker_slot = std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+        defer std.sync.Shared.release_mutex_with(move waker_slot) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let ready_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+        let ps_w = stop_flag.share()
+        defer std.sync.Shared.release_atomic(move ps_w)
+        let ws_w = waker_slot.share()
+        defer std.sync.Shared.release_mutex_with(move ws_w) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        let rt_w = ready_ch.sink()
+        defer std.sync.Sink.release(move rt_w)
+
+        scope {
+            let echo_task = fork { run_echo_server_once(echo_l) }
+            let proxy_task = fork {
+                run_proxy_reactor_metered(
+                    http_port,
+                    echo_port,
+                    ps_w,
+                    rt_w,
+                    ws_w,
+                    pub_socks,
+                    tx_c,
+                    rx_c,
+                )
+            }
+            defer {
+                signal_proxy_stop(stop_flag, waker_slot)
+                let _ = is_port_open(echo_port, 50u64)
+                let _ = std.tasks.Task.join_ok(move proxy_task)
+                let _ = std.tasks.Task.join_ok(move echo_task)
+            }
+
+            let started = ready_ch.recv_timeout(5_000_000_000u64)
+            assert started is .Ok(.Ok(()))
+
+            let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(pub_socks), .None)?
+            defer std.sys.Net.close_quiet(move cfd)
+            std.sys.Net.send(cfd, std.bytes.of_str("0123456789"))?
+            let got = std.bytes.Bytes.new()
+            let ok = net_read_exact(cfd, mut got, 20u64)?
+            assert ok
+            assert got.to_str()? == "REPLY_20_BYTES_EXACT"
+
+            let (tx_n, rx_n) = counters.snapshot()
+            assert tx_n == 10u64
+            assert rx_n == 20u64
+        }
+    }
+}

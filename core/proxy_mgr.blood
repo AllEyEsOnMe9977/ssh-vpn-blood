@@ -185,7 +185,7 @@ pub fn WinProxyManager.enable(m: WinProxyManager, http_port: u16) needs { WinReg
         if !backup_exists {
             let snap = read_current_snapshot()?
             let encoded = encode_proxy_backup(snap)
-            std.sys.write_text(st.backup_path, encoded) catch {
+            std.sys.Fs.write_atomic(st.backup_path, std.bytes.of_str(encoded)) catch {
                 std.sys.IoError { path, .. } => fail WinError { code: -1i32, message: "Failed to write backup $path" }
             }
         }

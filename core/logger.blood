@@ -12,6 +12,7 @@ priv struct LoggerInner {
     dir_path: str
     file_path: str
     file_name: str
+    redact_secret: str = ""
     enabled: bool
 }
 
@@ -20,14 +21,25 @@ pub struct SessionLogger {
     priv inner: std.sync.Shared<std.sync.Mutex<LoggerInner>>
 }
 
-priv fn sanitize_log_msg(msg: str) -> str {
+/// Hardens the session logs directory DACL to the current Windows user + LocalSystem only.
+pub fn harden_logs_dir(logs_dir: str) -> bool needs { WinPlatformSys } {
+    restrict_path_owner_only(logs_dir)
+}
+
+priv fn sanitize_log_msg(msg: str, secret: str) -> str {
+    let scrubbed = if !secret.is_empty() && msg.contains(secret) {
+        std.text.replace(msg, secret, "<redacted>")
+    } else {
+        msg
+    }
     let out: str = ""
-    std.text.reserve(mut out, msg.len())
+    std.text.reserve(mut out, scrubbed.len())
     let at: u64 = 0u64
-    while at < msg.len() {
-        let dec = std.text.decode_char(msg, at)
-        let ch = msg[at..at + dec.len]
-        if ch == "\r" || ch == "\n" {
+    while at < scrubbed.len() {
+        let dec = std.text.decode_char(scrubbed, at)
+        let ch = scrubbed[at..at + dec.len]
+        let code: u32 = dec.c
+        if (code < 0x20u32 && code != 0x09u32) || code == 0x7fu32 {
             out.push(" ")
         } else {
             out.push(ch)
@@ -156,6 +168,12 @@ pub fn SessionLogger.file_name(lg: SessionLogger) -> str {
     lg.inner.with_mutex({ mut st => st.file_name.clone() })
 }
 
+pub fn SessionLogger.set_redact_secret(lg: SessionLogger, secret: str) {
+    lg.inner.with_mutex() { mut st =>
+        st.redact_secret = secret.clone()
+    }
+}
+
 pub fn SessionLogger.log(
     lg: SessionLogger,
     level: str,
@@ -163,10 +181,10 @@ pub fn SessionLogger.log(
     msg: str,
 ) needs { std.sys.Fs, LocalClock } {
     let dt = format_local_datetime()
-    let clean = sanitize_log_msg(msg)
-    let line = "[$dt] [$level] [$category] $clean\r\n"
     lg.inner.with_mutex() { mut st =>
         if st.enabled {
+            let clean = sanitize_log_msg(msg, st.redact_secret)
+            let line = "[$dt] [$level] [$category] $clean\r\n"
             let _ = append_raw_line(st.file_path, line)
         }
     }
@@ -181,6 +199,6 @@ pub fn SessionLogger.log_config_summary(
     lg.log(
         "INFO",
         "CONFIG",
-        "host=${cfg.host} port=${cfg.port} user=${cfg.username} password=$pw_state socks=${cfg.socks_port} http=${cfg.http_port} sys_proxy=${cfg.set_system_proxy} auto_reconnect=${cfg.auto_reconnect}",
+        "host=${cfg.host} port=${cfg.port} user=${cfg.username} password=$pw_state socks=${cfg.socks_port} http=${cfg.http_port} sys_proxy=${cfg.set_system_proxy} auto_reconnect=${cfg.auto_reconnect} minimize_to_tray=${cfg.minimize_to_tray} verify_host_key=${cfg.verify_host_key}",
     )
 }

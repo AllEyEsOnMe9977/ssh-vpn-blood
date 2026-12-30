@@ -66,6 +66,40 @@ pub shareable extern service WinPlatformSys {
     fn write_stdout_raw(buf: [u8]) -> i32 = "vpn_write_stdout_raw"
 
     fn lock_window_fixed(title: [u8]) -> i32 = "vpn_lock_window_fixed"
+
+    fn dpapi_protect(
+        plain: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "vpn_dpapi_protect"
+
+    fn dpapi_unprotect(
+        cipher: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "vpn_dpapi_unprotect"
+
+    fn restrict_path_owner_only(path: [u8]) -> i32 = "vpn_restrict_path_owner_only"
+
+    fn clipboard_set_text(text: [u8]) -> i32 = "vpn_clipboard_set_text"
+
+    fn single_instance_acquire() -> i32 = "vpn_single_instance_acquire"
+
+    fn single_instance_release() = "vpn_single_instance_release"
+
+    fn activate_window(title: [u8]) -> i32 = "vpn_activate_window"
+
+    fn tray_init(tooltip: [u8]) -> i32 = "vpn_tray_init"
+
+    fn tray_update(state: u32, tooltip: [u8]) -> i32 = "vpn_tray_update"
+
+    fn tray_set_lang(is_persian: u32) -> i32 = "vpn_tray_set_lang"
+
+    fn tray_balloon(title: [u8], body: [u8]) -> i32 = "vpn_tray_balloon"
+
+    fn tray_poll_action() -> u32 = "vpn_tray_poll_action"
+
+    fn tray_destroy() = "vpn_tray_destroy"
 }
 
 /// Error returned by Windows Registry operations.
@@ -352,12 +386,99 @@ pub layer IdnaCodec.Live: IdnaCodec needs { WinPlatformSys } {
     }
 }
 
-/// Writes `SSH_VPN_PASS` directly to stdout without a trailing newline when `SSH_VPN_ASKPASS_MODE == "1"`.
-/// Returns `true` if askpass mode was handled and the process should exit immediately.
+pub const DPAPI_PREFIX: str = "dpapi:"
+
+/// Returns `true` when `s` holds a DPAPI-protected secret encoded with `dpapi:` prefix.
+pub fn is_protected_secret(s: str) -> bool {
+    s.starts_with(DPAPI_PREFIX)
+}
+
+/// Abstract secret protection service so config encryption tests run cleanly in memory.
+pub shareable service SecretProtector default SecretProtector.Live {
+    fn protect(plain: str) -> str fails { WinError }
+    fn unprotect(stored: str) -> str fails { WinError }
+}
+
+priv fn dpapi_protect_b64(plain: str) -> str needs { WinPlatformSys } fails { WinError } {
+    let pb = std.bytes.of_str(plain)
+    let out_buf = std.bytes.Bytes.with_capacity(65536u64)
+    out_buf.resize(65536u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = {
+        let dst = out_buf.slice_mut(0u64, 65536u64)
+        WinPlatformSys.dpapi_protect(pb, mut dst, mut out_len)
+    }
+    if rc != 0i32 {
+        fail WinError { code: rc, message: "CryptProtectData failed (code $rc)" }
+    }
+    let view = out_buf.view_of()
+    std.enc.base64_str(view[0..out_len], .Standard)
+}
+
+priv fn dpapi_unprotect_b64(b64: str) -> std.bytes.Bytes needs { WinPlatformSys } fails { WinError } {
+    let cipher_vec = std.enc.base64_decode_vec(std.bytes.of_str(b64.trim()), .Standard) catch {
+        std.Malformed { .. } => fail WinError { code: -87i32, message: "Invalid base64 DPAPI secret" }
+    }
+    let cipher_bytes = std.bytes.Bytes.new()
+    for b in cipher_vec {
+        cipher_bytes.push_byte(b)
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(65536u64)
+    out_buf.resize(65536u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = {
+        let dst = out_buf.slice_mut(0u64, 65536u64)
+        WinPlatformSys.dpapi_unprotect(cipher_bytes.view_of(), mut dst, mut out_len)
+    }
+    if rc != 0i32 {
+        out_buf.zeroize()
+        fail WinError { code: rc, message: "CryptUnprotectData failed (code $rc)" }
+    }
+    let plain_buf = std.bytes.Bytes.with_capacity(out_len)
+    plain_buf.push_bytes(out_buf.view_of()[0..out_len])
+    out_buf.zeroize()
+    plain_buf
+}
+
+pub layer SecretProtector.Live: SecretProtector needs { WinPlatformSys } {
+    fn protect(plain: str) -> str fails { WinError } {
+        let b64 = dpapi_protect_b64(plain)?
+        "$DPAPI_PREFIX$b64"
+    }
+
+    fn unprotect(stored: str) -> str fails { WinError } {
+        if !stored.starts_with(DPAPI_PREFIX) {
+            return stored.clone()
+        }
+        let b64 = stored[DPAPI_PREFIX.len()..stored.len()]
+        let plain_buf = dpapi_unprotect_b64(b64)?
+        let text = std.text.from_utf8_lossy(plain_buf.view_of())
+        plain_buf.zeroize()
+        text
+    }
+}
+
+/// Writes decrypted password directly to stdout without a trailing newline when `SSH_VPN_ASKPASS_MODE == "1"`.
+/// Prefers `SSH_VPN_PASS_DPAPI` (DPAPI-encrypted) and falls back to `SSH_VPN_PASS` for compatibility.
+/// Returns `true` if askpass mode was handled and the process should exit immediately (creates zero files).
 pub fn maybe_handle_askpass() -> bool needs { std.sys.Env, WinPlatformSys } {
     let mode = std.sys.Env.var("SSH_VPN_ASKPASS_MODE") ?? ""
     if mode != "1" {
         return false
+    }
+    if std.sys.Env.var("SSH_VPN_PASS_DPAPI") is .Some(enc) {
+        if !enc.is_empty() {
+            let dec_res: Result<std.bytes.Bytes, WinError> = try {
+                .Ok(dpapi_unprotect_b64(enc)?)
+            } catch {
+                e => .Err(e)
+            }
+            if dec_res is .Ok(plain_buf) {
+                let _ = WinPlatformSys.write_stdout_raw(plain_buf.view_of())
+                plain_buf.zeroize()
+                return true
+            }
+        }
     }
     let pw = std.sys.Env.var("SSH_VPN_PASS") ?? ""
     let pb = std.bytes.of_str(pw)
@@ -377,4 +498,78 @@ pub fn open_folder(path: str) -> bool needs { WinPlatformSys } {
     let pb = std.bytes.of_str(path)
     let rc = WinPlatformSys.open_folder(pb)
     rc == 0i32
+}
+
+/// Restricts a file or directory DACL to the current Windows user and LocalSystem only.
+pub fn restrict_path_owner_only(path: str) -> bool needs { WinPlatformSys } {
+    let pb = std.bytes.of_str(path)
+    WinPlatformSys.restrict_path_owner_only(pb) == 0i32
+}
+
+/// Copies UTF-8 text into the Windows clipboard as Unicode text.
+pub fn clipboard_set_text(text: str) -> bool needs { WinPlatformSys } {
+    let tb = std.bytes.of_str(text)
+    WinPlatformSys.clipboard_set_text(tb) == 0i32
+}
+
+/// Acquires the single-instance GUI mutex.
+/// Returns `0` if acquired, `1` if another instance is already running (and was asked to restore), or `<0` on error.
+pub fn single_instance_acquire() -> i32 needs { WinPlatformSys } {
+    WinPlatformSys.single_instance_acquire()
+}
+
+/// Releases the single-instance GUI mutex on shutdown.
+pub fn single_instance_release() needs { WinPlatformSys } {
+    WinPlatformSys.single_instance_release()
+}
+
+/// Shows/restores and focuses the application window matching `title`.
+pub fn activate_window(title: str) -> bool needs { WinPlatformSys } {
+    let tb = std.bytes.of_str(title)
+    WinPlatformSys.activate_window(tb) == 0i32
+}
+
+/// Actions dispatched from the native Windows system tray icon and context menu.
+@derive(Copy, Eq, Show)
+pub enum TrayAction {
+    None
+    Restore
+    ToggleConnect
+    TestIp
+    CopyProxy
+    OpenLogs
+    Exit
+}
+
+pub fn tray_init(tooltip: str) -> bool needs { WinPlatformSys } {
+    WinPlatformSys.tray_init(std.bytes.of_str(tooltip)) == 0i32
+}
+
+pub fn tray_update(state_code: u32, tooltip: str) -> bool needs { WinPlatformSys } {
+    WinPlatformSys.tray_update(state_code, std.bytes.of_str(tooltip)) == 0i32
+}
+
+pub fn tray_set_lang(is_persian: bool) needs { WinPlatformSys } {
+    let flag: u32 = if is_persian { 1u32 } else { 0u32 }
+    let _ = WinPlatformSys.tray_set_lang(flag)
+}
+
+pub fn tray_balloon(title: str, body: str) -> bool needs { WinPlatformSys } {
+    WinPlatformSys.tray_balloon(std.bytes.of_str(title), std.bytes.of_str(body)) == 0i32
+}
+
+pub fn tray_poll_action() -> TrayAction needs { WinPlatformSys } {
+    match WinPlatformSys.tray_poll_action() {
+        1u32 => .Restore
+        2u32 => .ToggleConnect
+        3u32 => .TestIp
+        4u32 => .CopyProxy
+        5u32 => .OpenLogs
+        6u32 => .Exit
+        _ => .None
+    }
+}
+
+pub fn tray_destroy() needs { WinPlatformSys } {
+    WinPlatformSys.tray_destroy()
 }

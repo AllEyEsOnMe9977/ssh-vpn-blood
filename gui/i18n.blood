@@ -1,0 +1,152 @@
+/// Bilingual localization (English LTR / Persian RTL) for Minimal SSH VPN.
+/// UI display labels pass Persian text through `shape_persian_visual` because Blood's
+/// Windows DirectWrite renderer is LTR-only; native Win32 tray tooltips stay logical UTF-8.
+namespace gui
+
+@derive(Copy, Eq, Show)
+pub enum Lang {
+    En
+    Fa
+}
+
+pub fn Lang.from_code(raw: str) -> Lang {
+    if core.normalize_language(raw) == "fa" {
+        .Fa
+    } else {
+        .En
+    }
+}
+
+pub fn Lang.code(l: Lang) -> str {
+    match l {
+        .En => "en"
+        .Fa => "fa"
+    }
+}
+
+pub fn Lang.is_rtl(l: Lang) -> bool {
+    l is .Fa
+}
+
+pub fn tr(l: Lang, en: str, fa: str) -> str {
+    match l {
+        .En => en.clone()
+        .Fa => shape_persian_visual(fa)
+    }
+}
+
+pub fn tr_status(l: Lang, state: core.TunnelState, disconnecting: bool, raw_label: str) -> str {
+    if disconnecting {
+        return tr(l, "Disconnecting...", "در حال قطع...")
+    }
+    match l {
+        .En => raw_label.clone()
+        .Fa => match state {
+            .Disconnected => {
+                if raw_label == "Disconnected" {
+                    shape_persian_visual("قطع")
+                } else {
+                    raw_label.clone()
+                }
+            }
+            .Connecting => {
+                if raw_label.starts_with("Connecting") {
+                    shape_persian_visual("در حال اتصال...")
+                } else if raw_label.starts_with("Reconnecting") || raw_label.starts_with("Connection lost") {
+                    shape_persian_visual("تلاش مجدد...")
+                } else {
+                    raw_label.clone()
+                }
+            }
+            .Connected => shape_persian_visual("متصل")
+        }
+    }
+}
+
+pub fn tr_validation_error(l: Lang, raw_msg: str) -> str {
+    match l {
+        .En => raw_msg.clone()
+        .Fa => {
+            if raw_msg.contains("Host is required") {
+                shape_persian_visual("آدرس سرور الزامی است.")
+            } else if raw_msg.contains("Host cannot start with") {
+                shape_persian_visual("آدرس سرور نباید با خط تیره شروع شود.")
+            } else if raw_msg.contains("Host cannot contain spaces") {
+                shape_persian_visual("آدرس سرور نباید شامل فاصله یا کاراکتر کنترلی باشد.")
+            } else if raw_msg.contains("Host is too long") {
+                shape_persian_visual("آدرس سرور بیش از حد طولانی است.")
+            } else if raw_msg.contains("Username and Password are required") {
+                shape_persian_visual("نام کاربری و رمز عبور الزامی هستند.")
+            } else if raw_msg.contains("Username cannot start with") {
+                shape_persian_visual("نام کاربری نباید با خط تیره شروع شود.")
+            } else if raw_msg.contains("Username cannot contain control") {
+                shape_persian_visual("نام کاربری نباید کاراکتر کنترلی داشته باشد.")
+            } else if raw_msg.contains("must be different") {
+                shape_persian_visual("پورت SOCKS5 و HTTP باید متفاوت باشند.")
+            } else if raw_msg.contains("between 1 and 65535") {
+                shape_persian_visual("پورت‌ها باید بین 1 تا 65535 باشند.")
+            } else if raw_msg.contains("valid numbers") {
+                shape_persian_visual("پورت‌ها باید عدد معتبر باشند.")
+            } else {
+                raw_msg.clone()
+            }
+        }
+    }
+}
+
+pub fn tr_ip_label(l: Lang, status: IpDisplay) -> str {
+    match status {
+        .Dash => tr(l, "VPN IP: —", "آی‌پی VPN: —")
+        .Checking => tr(l, "VPN IP: checking...", "آی‌پی VPN: در حال بررسی...")
+        .Ok { value } => match l {
+            .En => "VPN IP: $value"
+            .Fa => shape_persian_visual("آی‌پی VPN: $value")
+        }
+        .Failed => tr(l, "VPN IP: check failed", "آی‌پی VPN: ناموفق")
+    }
+}
+
+pub fn tr_toast(l: Lang, raw_toast: str) -> str {
+    match l {
+        .En => raw_toast.clone()
+        .Fa => {
+            if raw_toast.contains("VPN IP") {
+                shape_persian_visual("آی‌پی کپی شد!")
+            } else if raw_toast.contains("proxy") {
+                shape_persian_visual("آدرس پروکسی کپی شد!")
+            } else if raw_toast.contains("logs") {
+                shape_persian_visual("گزارش‌ها کپی شدند!")
+            } else {
+                shape_persian_visual("کپی شد!")
+            }
+        }
+    }
+}
+
+pub fn tr_tray_tooltip_logical(l: Lang, state: core.TunnelState, ip_status: IpDisplay) -> str {
+    match l {
+        .En => match state {
+            .Connected => match ip_status {
+                .Ok { value } => "Minimal SSH VPN — Connected ($value)"
+                _ => "Minimal SSH VPN — Connected"
+            }
+            .Connecting => "Minimal SSH VPN — Connecting..."
+            .Disconnected => "Minimal SSH VPN — Disconnected"
+        }
+        .Fa => match state {
+            .Connected => match ip_status {
+                .Ok { value } => "Minimal SSH VPN — متصل ($value)"
+                _ => "Minimal SSH VPN — متصل"
+            }
+            .Connecting => "Minimal SSH VPN — در حال اتصال..."
+            .Disconnected => "Minimal SSH VPN — قطع"
+        }
+    }
+}
+
+pub fn tr_tray_balloon_body(l: Lang) -> str {
+    match l {
+        .En => "Running in the system tray. Click the icon to restore or right-click to Exit."
+        .Fa => "برنامه در سینی سیستم فعال است. برای بازگردانی کلیک کنید یا برای خروج راست‌کلیک کنید."
+    }
+}

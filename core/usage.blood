@@ -1,0 +1,342 @@
+/// Accurate byte-level traffic counters and persistent per-config usage tracking (`usage.json`).
+/// Stores zero credentials — keyed solely by `user@host:port`.
+namespace core
+
+/// Thread-safe lock-free traffic counters shared between the proxy reactor and UI/CLI.
+pub struct TrafficCounters {
+    pub tx: std.sync.Shared<std.sync.Atomic<u64>>
+    pub rx: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn TrafficCounters.new() -> TrafficCounters {
+    TrafficCounters {
+        tx: std.sync.Shared.new_atomic<u64>(0u64)
+        rx: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn TrafficCounters.share(tc: TrafficCounters) -> TrafficCounters {
+    TrafficCounters {
+        tx: tc.tx.share()
+        rx: tc.rx.share()
+    }
+}
+
+pub fn TrafficCounters.release(move tc: TrafficCounters) {
+    let TrafficCounters { tx, rx } = move tc
+    std.sync.Shared.release_atomic(move tx)
+    std.sync.Shared.release_atomic(move rx)
+}
+
+pub fn TrafficCounters.reset(tc: TrafficCounters) {
+    tc.tx.with({ a => a.store(0u64, .Release) })
+    tc.rx.with({ a => a.store(0u64, .Release) })
+}
+
+pub fn TrafficCounters.add_tx(tc: TrafficCounters, n: u64) {
+    if n > 0u64 {
+        let _ = tc.tx.with({ a => a.fetch_add(n, .Relaxed) })
+    }
+}
+
+pub fn TrafficCounters.add_rx(tc: TrafficCounters, n: u64) {
+    if n > 0u64 {
+        let _ = tc.rx.with({ a => a.fetch_add(n, .Relaxed) })
+    }
+}
+
+pub fn TrafficCounters.snapshot(tc: TrafficCounters) -> (u64, u64) {
+    let tx = tc.tx.with({ a => a.load(.Acquire) })
+    let rx = tc.rx.with({ a => a.load(.Acquire) })
+    (tx, rx)
+}
+
+/// Stable non-secret identifier for per-config usage persistence.
+pub fn config_usage_key(host: str, port: u16, username: str) -> str {
+    let h = std.text.ascii_lower_str(sanitize_host(host))
+    let u = sanitize_credential(username)
+    if h.is_empty() || u.is_empty() {
+        return ""
+    }
+    "$u@$h:$port"
+}
+
+@derive(Eq, Show)
+pub struct ConfigUsageRecord {
+    pub key: str = ""
+    pub local_tx_bytes: u64 = 0u64
+    pub local_rx_bytes: u64 = 0u64
+    pub server_used_bytes: Option<u64> = .None
+    pub server_total_bytes: Option<u64> = .None
+    pub server_days_left: Option<u64> = .None
+    /// Exact local bytes transferred after the most recent SSH server quota banner.
+    /// Reset to 0 whenever a fresh server banner anchors `server_used_bytes`.
+    pub server_delta_bytes: u64 = 0u64
+}
+
+pub fn ConfigUsageRecord.clone_owned(r: ConfigUsageRecord) -> ConfigUsageRecord {
+    ConfigUsageRecord {
+        key: r.key.clone()
+        local_tx_bytes: r.local_tx_bytes
+        local_rx_bytes: r.local_rx_bytes
+        server_used_bytes: r.server_used_bytes
+        server_total_bytes: r.server_total_bytes
+        server_days_left: r.server_days_left
+        server_delta_bytes: r.server_delta_bytes
+    }
+}
+
+pub fn ConfigUsageRecord.local_total(r: ConfigUsageRecord) -> u64 {
+    r.local_tx_bytes + r.local_rx_bytes
+}
+
+/// Real-time effective usage bytes for this config:
+/// when a server quota anchor exists, returns `server_used_bytes + server_delta_bytes`
+/// (exact banner value plus exact bytes transferred since the banner arrived);
+/// otherwise returns `local_tx_bytes + local_rx_bytes`.
+pub fn ConfigUsageRecord.effective_used_bytes(r: ConfigUsageRecord) -> u64 {
+    match r.server_used_bytes {
+        .Some(base) => base + r.server_delta_bytes
+        .None => r.local_tx_bytes + r.local_rx_bytes
+    }
+}
+
+@derive(Eq, Show)
+pub struct UsageStore {
+    pub records: Vec<ConfigUsageRecord> = []
+}
+
+pub fn UsageStore.get_or_default(store: UsageStore, key: str) -> ConfigUsageRecord {
+    if key.is_empty() {
+        return ConfigUsageRecord {}
+    }
+    for i in 0u64..store.records.len() {
+        if store.records[i].key == key {
+            return ConfigUsageRecord.clone_owned(store.records[i])
+        }
+    }
+    ConfigUsageRecord { key: key.clone() }
+}
+
+pub fn UsageStore.upsert(mut store: UsageStore, rec: ConfigUsageRecord) {
+    if rec.key.is_empty() {
+        return
+    }
+    for i in 0u64..store.records.len() {
+        if store.records[i].key == rec.key {
+            store.records[i] = ConfigUsageRecord.clone_owned(rec)
+            return
+        }
+    }
+    store.records.push(ConfigUsageRecord.clone_owned(rec))
+}
+
+pub fn UsageStore.commit_session_delta(
+    mut store: UsageStore,
+    key: str,
+    delta_tx: u64,
+    delta_rx: u64,
+) {
+    if key.is_empty() || (delta_tx == 0u64 && delta_rx == 0u64) {
+        return
+    }
+    let rec = store.get_or_default(key)
+    rec.local_tx_bytes += delta_tx
+    rec.local_rx_bytes += delta_rx
+    rec.server_delta_bytes += (delta_tx + delta_rx)
+    store.upsert(rec)
+}
+
+/// Re-anchor server-reported quota from the SSH banner.
+/// Whenever `used` is `.Some(_)`, resets `server_delta_bytes = 0` so there is zero double-counting or drift.
+pub fn UsageStore.anchor_server_quota(
+    mut store: UsageStore,
+    key: str,
+    used: Option<u64>,
+    total: Option<u64>,
+    days: Option<u64>,
+) {
+    if key.is_empty() {
+        return
+    }
+    let rec = store.get_or_default(key)
+    if used is .Some(_) {
+        rec.server_used_bytes = used
+        rec.server_delta_bytes = 0u64
+    }
+    if total is .Some(_) {
+        rec.server_total_bytes = total
+    }
+    if days is .Some(_) {
+        rec.server_days_left = days
+    }
+    store.upsert(rec)
+}
+
+pub fn UsageStore.reset_config(mut store: UsageStore, key: str) {
+    if key.is_empty() {
+        return
+    }
+    for i in 0u64..store.records.len() {
+        if store.records[i].key == key {
+            store.records[i] = ConfigUsageRecord { key: key.clone() }
+            return
+        }
+    }
+}
+
+priv fn write_opt_u64(mut w: std.json.Writer, key: str, val: Option<u64>) {
+    w.key(key)
+    match val {
+        .Some(v) => w.u64(v)
+        .None => w.null()
+    }
+}
+
+pub fn encode_usage_json(store: UsageStore) -> str {
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.key("version")
+        w.u64(1u64)
+        w.key("records")
+        w.array() { mut w =>
+            for i in 0u64..store.records.len() {
+                let r = store.records[i]
+                w.object() { mut w =>
+                    w.key("key")
+                    w.str(r.key)
+                    w.key("local_tx_bytes")
+                    w.u64(r.local_tx_bytes)
+                    w.key("local_rx_bytes")
+                    w.u64(r.local_rx_bytes)
+                    write_opt_u64(mut w, "server_used_bytes", r.server_used_bytes)
+                    write_opt_u64(mut w, "server_total_bytes", r.server_total_bytes)
+                    write_opt_u64(mut w, "server_days_left", r.server_days_left)
+                    w.key("server_delta_bytes")
+                    w.u64(r.server_delta_bytes)
+                }
+            }
+        }
+    }
+    let raw = w.finish()
+    let pretty = std.json.format_pretty_with(raw, std.json.PrettyOptions { indent: 2u64 }) catch { std.json.Bad { .. } => raw }
+    pretty.push("\n")
+    pretty
+}
+
+priv fn opt_u64_field(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn parse_usage_json(text: str) -> UsageStore {
+    let store = UsageStore {}
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let arr_opt = try { cur.opt_field("records")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return store }
+    let iter = arr
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(el) = elem_opt else { break }
+        let key_opt = try { el.opt_str("key")? } catch { std.json.Bad { .. } => .None }
+        let .Some(key) = key_opt else { continue }
+        if key.is_empty() { continue }
+        let rec = ConfigUsageRecord {
+            key,
+            local_tx_bytes: opt_u64_field(el, "local_tx_bytes") ?? 0u64,
+            local_rx_bytes: opt_u64_field(el, "local_rx_bytes") ?? 0u64,
+            server_used_bytes: opt_u64_field(el, "server_used_bytes"),
+            server_total_bytes: opt_u64_field(el, "server_total_bytes"),
+            server_days_left: opt_u64_field(el, "server_days_left"),
+            server_delta_bytes: opt_u64_field(el, "server_delta_bytes") ?? 0u64,
+        }
+        store.upsert(rec)
+    }
+    store
+}
+
+pub fn load_usage_store(path: str) -> UsageStore needs { std.sys.Fs } {
+    let text = try {
+        if !std.sys.Fs.exists(path)? {
+            return UsageStore {}
+        }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return UsageStore {}
+        std.Malformed { .. } => return UsageStore {}
+    }
+    parse_usage_json(text)
+}
+
+pub fn save_usage_store(
+    path: str,
+    store: UsageStore,
+) needs { std.sys.Fs, WinPlatformSys } fails { WinError } {
+    let encoded = encode_usage_json(store)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { path: p, .. } => fail WinError { code: -1i32, message: "Failed to save usage $p" }
+    }
+    let _ = restrict_path_owner_only(path)
+}
+
+priv fn push_scaled_decimal(mut out: str, value_scaled: u64, decimals: u64) {
+    if decimals == 0u64 {
+        std.text.push_u64(mut out, value_scaled)
+        return
+    }
+    let div = if decimals == 1u64 { 10u64 } else { 100u64 }
+    std.text.push_u64(mut out, value_scaled / div)
+    out.push(".")
+    let rem = value_scaled % div
+    if decimals == 2u64 && rem < 10u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, rem)
+}
+
+/// Format bytes cleanly with binary IEC thresholds (`0 B`, `512 B`, `14.2 KB`, `128.4 MB`, `12.54 GB`, `1.02 TB`).
+pub fn format_bytes(bytes: u64) -> str {
+    let kb: u64 = 1_024u64
+    let mb: u64 = 1_048_576u64
+    let gb: u64 = 1_073_741_824u64
+    let tb: u64 = 1_099_511_627_776u64
+    let out: str = ""
+    if bytes >= tb {
+        let scaled = ((bytes.to_f64() / tb.to_f64()) * 100.0 + 0.5).to_u64()
+        push_scaled_decimal(mut out, scaled, 2u64)
+        out.push(" TB")
+    } else if bytes >= gb {
+        let scaled = ((bytes.to_f64() / gb.to_f64()) * 100.0 + 0.5).to_u64()
+        push_scaled_decimal(mut out, scaled, 2u64)
+        out.push(" GB")
+    } else if bytes >= mb {
+        let scaled = ((bytes.to_f64() / mb.to_f64()) * 10.0 + 0.5).to_u64()
+        push_scaled_decimal(mut out, scaled, 1u64)
+        out.push(" MB")
+    } else if bytes >= kb {
+        let scaled = ((bytes.to_f64() / kb.to_f64()) * 10.0 + 0.5).to_u64()
+        push_scaled_decimal(mut out, scaled, 1u64)
+        out.push(" KB")
+    } else {
+        std.text.push_u64(mut out, bytes)
+        out.push(" B")
+    }
+    out
+}
+
+pub fn format_rate(bytes_per_sec: u64) -> str {
+    let s = format_bytes(bytes_per_sec)
+    "$s/s"
+}
+
+/// Returns percentage in `[0.0, 100.0]` as formatted text with 1 decimal (e.g. `"25.1%"`).
+pub fn format_percent_tenths(used: u64, total: u64) -> str {
+    if total == 0u64 {
+        return "0.0%"
+    }
+    let tenths = ((used.to_f64() / total.to_f64()) * 1000.0 + 0.5).to_u64()
+    let out: str = ""
+    push_scaled_decimal(mut out, tenths, 1u64)
+    out.push("%")
+    out
+}

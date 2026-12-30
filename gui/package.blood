@@ -2,7 +2,7 @@
 Package {
     name: "gui"
     entry: "gui.main"
-    version: "1.0.0"
+    version: "1.1.0"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     deps: [
@@ -12,8 +12,13 @@ Package {
         Dep { name: "motion", source: .Blood },
     ]
     ffi: .Some { value: Ffi {
-        symbols: []
+        symbols: ["vpn_gui_*"]
+        common: Link { include_dirs: ["native"] }
         windows: Link {
+            c_sources: ["native/gui_chrome.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32", "kernel32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

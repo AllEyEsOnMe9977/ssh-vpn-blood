@@ -567,6 +567,162 @@ test "signal_tunnel_stop and reset_tunnel_stop support multi-cycle connect/disco
     assert wait_stop_or_sleep(shared, stop_ch, 200u64) == true
 }
 
+layer FakeSecretProtector: SecretProtector {
+    fn protect(plain: str) -> str fails { WinError } {
+        let hx = std.enc.hex_str(std.bytes.of_str(plain))
+        "dpapi:MOCK:$hx"
+    }
+    fn unprotect(stored: str) -> str fails { WinError } {
+        if stored.starts_with("dpapi:MOCK:") {
+            let hx = stored[11u64..stored.len()]
+            let bytes = std.enc.hex_decode_vec(hx) catch {
+                std.Malformed { .. } => fail WinError { code: -13i32, message: "corrupt mock hex" }
+            }
+            let out = std.bytes.Bytes.new()
+            for b in bytes { out.push_byte(b) }
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        fail WinError { code: -13i32, message: "corrupt mock dpapi blob" }
+    }
+}
+
+test "SecretProtector.Live DPAPI round-trip handles Unicode/symbols and rejects corrupt blobs" {
+    provide { WinPlatformSys, SecretProtector.Live } {
+        let plain = "P@ss w0rd! #123 فارسی"
+        let enc = SecretProtector.protect(plain)?
+        assert is_protected_secret(enc)
+        assert !enc.contains(plain)
+        let dec = SecretProtector.unprotect(enc)?
+        assert dec == plain
+
+        let bad_ok = try {
+            let _ = SecretProtector.unprotect("dpapi:AAAA")?
+            true
+        } catch {
+            WinError { .. } => false
+        }
+        assert !bad_ok
+    }
+}
+
+test "load_config_secure and save_config_secure encrypt passwords and handle corrupt blobs" {
+    provide { std.sys.MemFs, FakeSecretProtector, WinPlatformSys } {
+        let cfg = Config {
+            host: "vpn.example.com"
+            port: 7085u16
+            username: "Alice"
+            password: "MySecretPassword!"
+            socks_port: 10908u16
+            http_port: 10909u16
+            set_system_proxy: true
+            auto_reconnect: true
+            minimize_to_tray: true
+            verify_host_key: true
+        }
+        save_config_secure("cfg_sec.json", cfg)?
+        let raw = std.sys.Fs.read_text("cfg_sec.json")?
+        assert raw.contains("dpapi:MOCK:")
+        assert !raw.contains("MySecretPassword!")
+
+        let (loaded, failed) = load_config_secure("cfg_sec.json")
+        assert !failed
+        assert loaded.password == "MySecretPassword!"
+        assert loaded.verify_host_key == true
+        assert loaded.minimize_to_tray == true
+
+        // Corrupt DPAPI value clears password safely and reports decrypt_failed = true.
+        std.sys.write_text("cfg_bad.json", r#"{"host":"vpn.example.com","password":"dpapi:INVALID_BLOB"}"#)?
+        let (bad_cfg, bad_failed) = load_config_secure("cfg_bad.json")
+        assert bad_failed
+        assert bad_cfg.password == ""
+    }
+}
+
+test "validate_config_fields rejects argument injection, whitespace, control chars, and identical ports" {
+    let cases_bad_host = ["-oProxyCommand=calc", "bad host.com", "host\tname"]
+    for h in cases_bad_host {
+        let rejected = try {
+            let _ = validate_config_fields(h, "7085", "user", "pass", "10908", "10909", true, true)?
+            false
+        } catch { ConfigError { .. } => true }
+        assert rejected
+    }
+    let bad_user = try {
+        let _ = validate_config_fields("a.com", "7085", "-admin", "pass", "10908", "10909", true, true)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert bad_user
+
+    let same_ports = try {
+        let _ = validate_config_fields("a.com", "7085", "user", "pass", "10908", "10908", true, true)?
+        false
+    } catch { ConfigError { .. } => true }
+    assert same_ports
+}
+
+test "build_ssh_args isolates OpenSSH config, terminates options with --, and supports TOFU known_hosts" {
+    let cfg = Config {
+        host: "vpn.example.com"
+        port: 7085u16
+        username: "Alice"
+        password: "Secret"
+        socks_port: 10908u16
+        http_port: 10909u16
+        verify_host_key: false
+    }
+    let args_off = build_ssh_args(cfg, 10908u16, "C:\\app\\known_hosts")
+    let joined_off = std.text.join(args_off, " ")
+    assert joined_off.contains("-F NUL")
+    assert joined_off.contains("ForwardAgent=no")
+    assert joined_off.contains("ForwardX11=no")
+    assert joined_off.contains("PermitLocalCommand=no")
+    assert joined_off.contains("StrictHostKeyChecking=no")
+    assert joined_off.contains("UserKnownHostsFile=NUL")
+    assert args_off[args_off.len() - 2u64] == "--"
+    assert args_off[args_off.len() - 1u64] == "Alice@vpn.example.com"
+
+    cfg.verify_host_key = true
+    let args_on = build_ssh_args(cfg, 10908u16, "C:\\app\\known_hosts")
+    let joined_on = std.text.join(args_on, " ")
+    assert joined_on.contains("StrictHostKeyChecking=accept-new")
+    assert joined_on.contains("UserKnownHostsFile=C:\\app\\known_hosts")
+}
+
+test "is_host_key_mismatch detects MITM warnings and logger redacts active secret + control chars" {
+    assert is_host_key_mismatch(["WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"])
+    assert is_host_key_mismatch(["Host key verification failed."])
+    assert !is_host_key_mismatch(["Permission denied, please try again."])
+
+    provide { std.sys.MemFs, FakeClock } {
+        let lg = SessionLogger.open("sec_app", "gui", 5u64)
+        defer lg.release()
+        lg.set_redact_secret("Top$$ecret!42")
+        lg.log("INFO", "APP", "oops leaked Top$$ecret!42\u{0007}end")
+        let content = std.sys.Fs.read_text(lg.file_path())?
+        assert content.contains("oops leaked <redacted> end")
+        assert !content.contains("Top$$ecret!42")
+    }
+}
+
+test "parse_http_head rejects invalid method, version, control chars, and strips Proxy-Authenticate" {
+    let bad_ver = std.bytes.of_str("GET http://example.com/ HTTP/2.0\r\nHost: example.com")
+    let rej_ver = try { let _ = parse_http_head(bad_ver)?; false } catch { HttpParseError { .. } => true }
+    assert rej_ver
+
+    let bad_method = std.bytes.of_str("G!ET http://example.com/ HTTP/1.1\r\nHost: example.com")
+    let rej_method = try { let _ = parse_http_head(bad_method)?; false } catch { HttpParseError { .. } => true }
+    assert rej_method
+
+    let pa_raw = std.bytes.of_str("GET http://example.com/ HTTP/1.1\r\nProxy-Authenticate: Basic\r\nHost: example.com")
+    match parse_http_head(pa_raw)? {
+        .Forward { outgoing_head, .. } => {
+            let s = outgoing_head.to_str()?
+            assert !s.contains("Proxy-Authenticate")
+        }
+        _ => assert false
+    }
+}
+
 test "run_tunnel_worker emits Disconnected on user stop and preserves error label on missing ssh" {
     let reg = std.sync.Shared.new_mutex(FakeRegState {})
     let reg_l = reg.share()
@@ -596,7 +752,7 @@ test "run_tunnel_worker emits Disconnected on user stop and preserves error labe
         auto_reconnect: true
     }
 
-    provide { std.sys.MemFs, FakeWinReg(reg_l), std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, IdnaPassthrough, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, FakeWinReg(reg_l), std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, IdnaPassthrough, FakeSecretProtector, std.tasks.PoolTasks } {
         // Case 1: User requested stop -> worker must emit Disconnected status.
         reset_tunnel_stop(shared, stop_ch)
         signal_tunnel_stop(shared, stop_ch)
@@ -628,6 +784,7 @@ test "run_tunnel_worker emits Disconnected on user stop and preserves error labe
 
 test "app identity and SemVer version constants are valid" {
     assert APP_NAME == "Minimal SSH VPN"
+    assert APP_VERSION == "1.1.0"
     let parts = APP_VERSION.split(".")
     assert parts.len() == 3u64
     for part in parts {
@@ -641,4 +798,76 @@ test "app identity and SemVer version constants are valid" {
         }
         assert parsed
     }
+}
+
+test "parse_size_to_bytes and parse_days_value handle ASCII, Persian digits, and English/Persian units" {
+    assert parse_size_to_bytes("12.5 GB") == .Some(13_421_772_800u64)
+    assert parse_size_to_bytes("450 MB") == .Some(471_859_200u64)
+    assert parse_size_to_bytes("۵۰ گیگابایت") == .Some(53_687_091_200u64)
+    assert parse_size_to_bytes("۲.۵ گیگابایت") == .Some(2_684_354_560u64)
+    assert parse_size_to_bytes("512 KB") == .Some(524_288u64)
+    assert parse_size_to_bytes("no number") is .None
+    assert parse_days_value("18") == .Some(18u64)
+    assert parse_days_value("۱۸ روز") == .Some(18u64)
+    assert parse_days_value("—") is .None
+
+    let acct = AccountInfo {}
+    let _ = parse_account_banner(mut acct, "روزهای مانده: ۲۲")
+    let _ = parse_account_banner(mut acct, "حجم مصرف شده: 12.5 GB")
+    let _ = parse_account_banner(mut acct, "حجم کل: 50 GB")
+    assert acct.days_left == .Some(22u64)
+    assert acct.used_bytes == .Some(13_421_772_800u64)
+    assert acct.total_bytes == .Some(53_687_091_200u64)
+}
+
+test "UsageStore persists per-config usage, re-anchors server quota without drift, and formats cleanly" {
+    assert config_usage_key("https://VPN.Example.COM/", 7085u16, "Alice") == "Alice@vpn.example.com:7085"
+    assert config_usage_key("", 7085u16, "Alice") == ""
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(1_536u64) == "1.5 KB"
+    assert format_bytes(1_048_576u64) == "1.0 MB"
+    assert format_bytes(1_073_741_824u64) == "1.00 GB"
+    assert format_rate(2_097_152u64) == "2.0 MB/s"
+    assert format_percent_tenths(125u64, 500u64) == "25.0%"
+    assert format_percent_tenths(0u64, 0u64) == "0.0%"
+
+    provide { std.sys.MemFs, WinPlatformSys } {
+        let store = UsageStore {}
+        let k1 = "Alice@vpn1.example.com:7085"
+        let k2 = "Bob@vpn2.example.com:443"
+
+        // Local metering before server banner
+        store.commit_session_delta(k1, 1000u64, 4000u64)
+        assert store.get_or_default(k1).effective_used_bytes() == 5000u64
+
+        // Server banner anchors quota and resets server_delta_bytes to 0 (prevents drift)
+        store.anchor_server_quota(k1, .Some(10_000_000u64), .Some(50_000_000u64), .Some(15u64))
+        assert store.get_or_default(k1).server_delta_bytes == 0u64
+        assert store.get_or_default(k1).effective_used_bytes() == 10_000_000u64
+
+        // Subsequent session traffic adds accurately on top of server anchor
+        store.commit_session_delta(k1, 200u64, 800u64)
+        assert store.get_or_default(k1).effective_used_bytes() == 10_001_000u64
+        assert store.get_or_default(k1).local_total() == 6000u64
+
+        // Separate config stays independent
+        store.commit_session_delta(k2, 300u64, 700u64)
+        assert store.get_or_default(k2).effective_used_bytes() == 1000u64
+
+        // Round-trip via MemFs JSON
+        save_usage_store("usage.json", store)?
+        let loaded = load_usage_store("usage.json")
+        assert loaded.get_or_default(k1) == store.get_or_default(k1)
+        assert loaded.get_or_default(k2) == store.get_or_default(k2)
+    }
+}
+
+test "Config language field round-trips and normalizes invalid codes to en" {
+    let cfg = parse_config_json(r#"{"host":"a.com","language":"fa"}"#)
+    assert cfg.language == "fa"
+    let enc = encode_config_json(cfg)
+    assert parse_config_json(enc).language == "fa"
+    assert normalize_language("fa-IR") == "fa"
+    assert normalize_language("de") == "en"
 }

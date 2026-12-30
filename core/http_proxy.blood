@@ -5,6 +5,7 @@ namespace core
 
 priv const LISTENER_TOKEN_RAW: u64 = 1u64
 priv const PROXY_WAKE_TOKEN_RAW: u64 = 2u64
+priv const SOCKS_LISTENER_TOKEN_RAW: u64 = 3u64
 priv const CONN_TOKEN_BASE: u64 = 16u64
 priv const MAX_HEAD_BYTES: u64 = 262_144u64
 priv const RELAY_BUF_CAP: u64 = 65_536u64
@@ -16,6 +17,7 @@ priv const SOCKS_GREET_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const SOCKS_CONNECT_TIMEOUT_NS: u64 = 15_000_000_000u64
 priv const HALF_CLOSE_DRAIN_NS: u64 = 5_000_000_000u64
 priv const POLL_IDLE_SLICE_NS: u64 = 100_000_000u64
+priv const MAX_ACTIVE_CONNS: u64 = 256u64
 
 @derive(Copy, Eq)
 priv enum ConnStage {
@@ -36,6 +38,7 @@ priv struct ProxyConn {
     stage: ConnStage = .ReadingHead
     is_connect: bool = false
     is_loopback: bool = false
+    is_raw_socks: bool = false
     dest_host: str = ""
     dest_port: u16 = 0u16
     client: Option<std.os.Fd> = .None
@@ -151,10 +154,11 @@ priv fn fail_conn_with_http(mut c: ProxyConn, status: str, msg: str) {
 }
 
 /// Non-blocking write of as many bytes as the socket accepts from the front of `buf`.
-/// Returns `true` if ok (possibly partial or WouldBlock), `false` on fatal socket error.
-priv fn flush_buf_to_fd(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    if buf.is_empty() { return true }
-    let .Some(fd) = fd_opt else { return false }
+/// Returns `(ok, bytes_sent)`.
+priv fn flush_buf_to_fd(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes) -> (bool, u64) needs { std.sys.Net } {
+    if buf.is_empty() { return (true, 0u64) }
+    let .Some(fd) = fd_opt else { return (false, 0u64) }
+    let total_sent: u64 = 0u64
     while !buf.is_empty() {
         let res: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.send_from(fd, buf, 0u64)?)
@@ -163,32 +167,33 @@ priv fn flush_buf_to_fd(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes) -> 
         }
         match res {
             .Ok(n) => {
-                if n == 0u64 { return true }
+                if n == 0u64 { return (true, total_sent) }
                 buf.consume(n)
+                total_sent += n
             }
             .Err(e) => {
-                if is_would_block(e) { return true }
-                return false
+                if is_would_block(e) { return (true, total_sent) }
+                return (false, total_sent)
             }
         }
     }
-    true
+    (true, total_sent)
 }
 
 /// Non-blocking read into `buf` up to `max_bytes`.
-/// Returns: `0` = EOF, `1` = read some or WouldBlock, `2` = fatal error.
-priv fn read_fd_into(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes, max_bytes: u64) -> u8 needs { std.sys.Net } {
-    if max_bytes == 0u64 { return 1u8 }
-    let .Some(fd) = fd_opt else { return 2u8 }
+/// Returns: `(status, bytes_read)` where `0` = EOF, `1` = read some or WouldBlock, `2` = fatal error.
+priv fn read_fd_into(fd_opt: Option<std.os.Fd>, mut buf: std.bytes.Bytes, max_bytes: u64) -> (u8, u64) needs { std.sys.Net } {
+    if max_bytes == 0u64 { return (1u8, 0u64) }
+    let .Some(fd) = fd_opt else { return (2u8, 0u64) }
     let res: Result<u64, std.sys.IoError> = try {
         .Ok(std.sys.Net.recv_upto(fd, mut buf, max_bytes)?)
     } catch {
         e => .Err(e)
     }
     match res {
-        .Ok(0u64) => 0u8
-        .Ok(_n) => 1u8
-        .Err(e) => if is_would_block(e) { 1u8 } else { 2u8 }
+        .Ok(0u64) => (0u8, 0u64)
+        .Ok(n) => (1u8, n)
+        .Err(e) => if is_would_block(e) { (1u8, 0u64) } else { (2u8, 0u64) }
     }
 }
 
@@ -245,7 +250,17 @@ priv fn start_upstream_dial(
     let _ = poller
 }
 
+priv fn add_counter(counter: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
+    if delta == 0u64 { return }
+    let _ = counter.with({ a => a.fetch_add(delta, .Relaxed) })
+}
+
 priv fn on_upstream_connected(mut c: ProxyConn, now_ns: u64) {
+    if c.is_raw_socks {
+        c.stage = .Relaying
+        c.deadline_ns = 0u64
+        return
+    }
     if c.is_loopback {
         if c.is_connect {
             c.u2c.push_str("HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -267,13 +282,48 @@ priv fn on_upstream_connected(mut c: ProxyConn, now_ns: u64) {
     c.deadline_ns = now_ns + SOCKS_GREET_TIMEOUT_NS
 }
 
-priv fn step_conn_io(
-    mut poller: std.sys.Poller,
+priv fn start_raw_socks_dial(
     mut c: ProxyConn,
     socks_port: u16,
     now_ns: u64,
+) needs { std.sys.Net } {
+    c.is_raw_socks = true
+    c.is_loopback = false
+    let addr = std.sys.SocketAddr.localhost(socks_port)
+    let start_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        e => .Err(e)
+    }
+    match start_res {
+        .Err(_) => {
+            c.stage = .Closed
+        }
+        .Ok(.Connected { fd }) => {
+            let old_u = std.mem.replace(mut c.upstream, .Some(move fd))
+            if move old_u is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+            on_upstream_connected(mut c, now_ns)
+        }
+        .Ok(.InProgress { fd }) => {
+            let old_u = std.mem.replace(mut c.upstream, .Some(move fd))
+            if move old_u is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+            c.stage = .DialingUpstream
+            c.deadline_ns = now_ns + DIAL_SOCKS_TIMEOUT_NS
+        }
+    }
+}
+
+priv fn step_conn_io(
+    mut poller: std.sys.Poller,
+    mut c: ProxyConn,
+    http_port: u16,
+    socks_port: u16,
+    public_socks_port: u16,
+    now_ns: u64,
     is_client_ev: bool,
     ev: std.sys.PollEvent,
+    tx_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    rx_counter: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Net, std.sys.Poll, IdnaCodec } {
     if c.stage is .Closed { return }
 
@@ -289,7 +339,7 @@ priv fn step_conn_io(
                 fail_conn_with_http(mut c, "431 Request Header Fields Too Large", "Headers too large")
                 return
             }
-            let r = read_fd_into(c.client, mut c.head_buf, space)
+            let (r, _rn) = read_fd_into(c.client, mut c.head_buf, space)
             if r == 0u8 || r == 2u8 {
                 close_conn(mut poller, mut c)
                 return
@@ -307,6 +357,13 @@ priv fn step_conn_io(
                         fail_conn_with_http(mut c, e.status, e.message)
                     }
                     .Ok(.Connect { host, port }) => {
+                        let blocked_local = port == http_port
+                            || port == socks_port
+                            || (public_socks_port > 0u16 && port == public_socks_port)
+                        if is_loopback_host(host) && blocked_local {
+                            fail_conn_with_http(mut c, "403 Forbidden", "Loopback access to local VPN proxy ports is blocked")
+                            return
+                        }
                         c.is_connect = true
                         c.dest_host = host
                         c.dest_port = port
@@ -317,6 +374,13 @@ priv fn step_conn_io(
                         start_upstream_dial(mut poller, mut c, socks_port, now_ns)
                     }
                     .Ok(.Forward { host, port, outgoing_head }) => {
+                        let blocked_local = port == http_port
+                            || port == socks_port
+                            || (public_socks_port > 0u16 && port == public_socks_port)
+                        if is_loopback_host(host) && blocked_local {
+                            fail_conn_with_http(mut c, "403 Forbidden", "Loopback access to local VPN proxy ports is blocked")
+                            return
+                        }
                         c.is_connect = false
                         c.dest_host = host
                         c.dest_port = port
@@ -332,7 +396,8 @@ priv fn step_conn_io(
         }
         .SendingError => {
             if !is_client_ev { return }
-            if !flush_buf_to_fd(c.client, mut c.u2c) || c.u2c.is_empty() {
+            let (ok, _sn) = flush_buf_to_fd(c.client, mut c.u2c)
+            if !ok || c.u2c.is_empty() {
                 close_conn(mut poller, mut c)
             }
         }
@@ -351,7 +416,11 @@ priv fn step_conn_io(
                     std.sys.IoError { .. } => false
                 }
                 if !ok {
-                    fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: upstream connection refused")
+                    if c.is_raw_socks {
+                        close_conn(mut poller, mut c)
+                    } else {
+                        fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: upstream connection refused")
+                    }
                     return
                 }
                 on_upstream_connected(mut c, now_ns)
@@ -359,7 +428,8 @@ priv fn step_conn_io(
         }
         .SocksGreetWrite => {
             if is_client_ev { return }
-            if !flush_buf_to_fd(c.upstream, mut c.ctrl_buf) {
+            let (ok, _sn) = flush_buf_to_fd(c.upstream, mut c.ctrl_buf)
+            if !ok {
                 fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 greeting write failed")
                 return
             }
@@ -371,7 +441,7 @@ priv fn step_conn_io(
         .SocksGreetRead => {
             if is_client_ev { return }
             let need = if c.ctrl_buf.len() >= 2u64 { 0u64 } else { 2u64 - c.ctrl_buf.len() }
-            let r = read_fd_into(c.upstream, mut c.ctrl_buf, need)
+            let (r, _rn) = read_fd_into(c.upstream, mut c.ctrl_buf, need)
             if r != 1u8 {
                 fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 greeting closed")
                 return
@@ -400,7 +470,8 @@ priv fn step_conn_io(
         }
         .SocksConnectWrite => {
             if is_client_ev { return }
-            if !flush_buf_to_fd(c.upstream, mut c.ctrl_buf) {
+            let (ok, _sn) = flush_buf_to_fd(c.upstream, mut c.ctrl_buf)
+            if !ok {
                 fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 connect write failed")
                 return
             }
@@ -411,7 +482,7 @@ priv fn step_conn_io(
         }
         .SocksConnectRead => {
             if is_client_ev { return }
-            let r = read_fd_into(c.upstream, mut c.ctrl_buf, 300u64)
+            let (r, _rn) = read_fd_into(c.upstream, mut c.ctrl_buf, 300u64)
             if r != 1u8 {
                 fail_conn_with_http(mut c, "502 Bad Gateway", "Proxy Error: SOCKS5 connect reply closed")
                 return
@@ -425,7 +496,11 @@ priv fn step_conn_io(
                     // Any extra bytes past the SOCKS5 reply belong to the upstream stream.
                     let v = c.ctrl_buf.view_of()
                     if consumed < c.ctrl_buf.len() {
+                        let extra = c.ctrl_buf.len() - consumed
                         c.u2c.push_bytes(v[consumed..c.ctrl_buf.len()])
+                        if !c.is_loopback {
+                            add_counter(rx_counter, extra)
+                        }
                     }
                     c.ctrl_buf.clear()
                     if c.is_connect {
@@ -445,7 +520,8 @@ priv fn step_conn_io(
         }
         .SendingConnectOk => {
             if !is_client_ev { return }
-            if !flush_buf_to_fd(c.client, mut c.u2c) {
+            let (ok, _sn) = flush_buf_to_fd(c.client, mut c.u2c)
+            if !ok {
                 close_conn(mut poller, mut c)
                 return
             }
@@ -457,14 +533,15 @@ priv fn step_conn_io(
         .Relaying => {
             if is_client_ev {
                 if ev.writable && !c.u2c.is_empty() {
-                    if !flush_buf_to_fd(c.client, mut c.u2c) {
+                    let (ok, _sn) = flush_buf_to_fd(c.client, mut c.u2c)
+                    if !ok {
                         close_conn(mut poller, mut c)
                         return
                     }
                 }
                 if (ev.readable || ev.hangup || ev.error) && !c.c_eof_in && c.c2u.len() < RELAY_BUF_CAP {
                     let cap = std.num.min<u64>(READ_CHUNK_BYTES, RELAY_BUF_CAP - c.c2u.len())
-                    let r = read_fd_into(c.client, mut c.c2u, cap)
+                    let (r, _rn) = read_fd_into(c.client, mut c.c2u, cap)
                     if r == 0u8 {
                         c.c_eof_in = true
                         if c.drain_deadline_ns == 0u64 { c.drain_deadline_ns = now_ns + HALF_CLOSE_DRAIN_NS }
@@ -473,23 +550,34 @@ priv fn step_conn_io(
                         return
                     }
                 }
-                // Try immediate write-through to upstream to cut latency.
+                // Try immediate write-through to upstream to cut latency and meter exact bytes sent.
                 if !c.c2u.is_empty() {
-                    if !flush_buf_to_fd(c.upstream, mut c.c2u) {
+                    let (ok, sent) = flush_buf_to_fd(c.upstream, mut c.c2u)
+                    if !c.is_loopback {
+                        add_counter(tx_counter, sent)
+                    }
+                    if !ok {
                         close_conn(mut poller, mut c)
                         return
                     }
                 }
             } else {
                 if ev.writable && !c.c2u.is_empty() {
-                    if !flush_buf_to_fd(c.upstream, mut c.c2u) {
+                    let (ok, sent) = flush_buf_to_fd(c.upstream, mut c.c2u)
+                    if !c.is_loopback {
+                        add_counter(tx_counter, sent)
+                    }
+                    if !ok {
                         close_conn(mut poller, mut c)
                         return
                     }
                 }
                 if (ev.readable || ev.hangup || ev.error) && !c.u_eof_in && c.u2c.len() < RELAY_BUF_CAP {
                     let cap = std.num.min<u64>(READ_CHUNK_BYTES, RELAY_BUF_CAP - c.u2c.len())
-                    let r = read_fd_into(c.upstream, mut c.u2c, cap)
+                    let (r, recvd) = read_fd_into(c.upstream, mut c.u2c, cap)
+                    if !c.is_loopback {
+                        add_counter(rx_counter, recvd)
+                    }
                     if r == 0u8 {
                         c.u_eof_in = true
                         if c.drain_deadline_ns == 0u64 { c.drain_deadline_ns = now_ns + HALF_CLOSE_DRAIN_NS }
@@ -505,7 +593,8 @@ priv fn step_conn_io(
                 }
                 // Try immediate write-through to client.
                 if !c.u2c.is_empty() {
-                    if !flush_buf_to_fd(c.client, mut c.u2c) {
+                    let (ok, _sn) = flush_buf_to_fd(c.client, mut c.u2c)
+                    if !ok {
                         close_conn(mut poller, mut c)
                         return
                     }
@@ -567,12 +656,57 @@ priv fn update_conn_interests(mut poller: std.sys.Poller, mut c: ProxyConn) need
     c.u_interest = ui
 }
 
+priv fn insert_accepted_conn(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ProxyConn>,
+    move nc: ProxyConn,
+) needs { std.sys.Net, std.sys.Poll } {
+    let reuse_opt: Option<u64> = .None
+    for scan_id in 0u64..conns.len_linear() {
+        if conns[scan_id].stage is .Closed {
+            reuse_opt = .Some(scan_id)
+            break
+        }
+    }
+    if reuse_opt is .Some(reuse_id) {
+        nc.id = reuse_id
+        update_conn_interests(mut poller, mut nc)
+        let old_pc = std.mem.replace(mut conns[reuse_id], move nc)
+        drop_conn(mut poller, move old_pc)
+    } else if conns.len_linear() >= MAX_ACTIVE_CONNS {
+        drop_conn(mut poller, move nc)
+    } else {
+        nc.id = conns.len_linear()
+        update_conn_interests(mut poller, mut nc)
+        conns.push_linear(move nc)
+    }
+}
+
+/// Unmetered wrapper preserving the original 5-argument signature.
 pub fn run_proxy_reactor(
     http_port: u16,
     socks_port: u16,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     ready_tx: std.sync.Sink<Result<(), str>>,
     waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+) needs { std.sys.Net, std.sys.Poll, IdnaCodec } {
+    let dummy_tx = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move dummy_tx)
+    let dummy_rx = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move dummy_rx)
+    run_proxy_reactor_metered(http_port, socks_port, stop_flag, ready_tx, waker_slot, 0u16, dummy_tx, dummy_rx)
+}
+
+/// Full non-blocking HTTP/HTTPS + optional raw SOCKS5 proxy reactor with exact byte-level metering.
+pub fn run_proxy_reactor_metered(
+    http_port: u16,
+    socks_port: u16,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    ready_tx: std.sync.Sink<Result<(), str>>,
+    waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    public_socks_port: u16,
+    tx_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    rx_counter: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { std.sys.Net, std.sys.Poll, IdnaCodec } {
     let bind_addr = std.sys.SocketAddr.localhost(http_port)
     let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 128i32 }
@@ -585,8 +719,34 @@ pub fn run_proxy_reactor(
         }
     }
     defer std.sys.Net.close_quiet(move listener)
-
     let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { std.sys.IoError { .. } => () }
+
+    // Optional metered SOCKS5 passthrough listener so direct SOCKS5 apps are counted with 100% accuracy.
+    let socks_listener_opt: Option<std.os.Fd> = if public_socks_port > 0u16 && public_socks_port != socks_port && public_socks_port != http_port {
+        let s_addr = std.sys.SocketAddr.localhost(public_socks_port)
+        let s_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.listen(s_addr, opts)?)
+        } catch {
+            e => .Err(e)
+        }
+        match s_res {
+            .Ok(sfd) => {
+                let _ = try { std.sys.Net.set_nonblocking(sfd, true)? } catch { std.sys.IoError { .. } => () }
+                .Some(move sfd)
+            }
+            .Err(std.sys.IoError { path, .. }) => {
+                let _ = ready_tx.try_send(.Err("Failed to bind SOCKS5 relay on 127.0.0.1:$public_socks_port ($path)"))
+                return
+            }
+        }
+    } else {
+        .None
+    }
+    defer {
+        if move socks_listener_opt is .Some(sfd) {
+            std.sys.Net.close_quiet(move sfd)
+        }
+    }
 
     let poller: std.sys.Poller = try {
         std.sys.Poll.open()?
@@ -613,6 +773,25 @@ pub fn run_proxy_reactor(
     }
     if !reg_ok {
         let _ = ready_tx.try_send(.Err("Failed to register HTTP listener in poller"))
+        return
+    }
+
+    let socks_reg_ok = true
+    if socks_listener_opt is .Some(sfd) {
+        socks_reg_ok = try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                std.os.Fd.borrow(sfd),
+                std.sys.Token { raw: SOCKS_LISTENER_TOKEN_RAW },
+                std.sys.Interest.of(.Readable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    if !socks_reg_ok {
+        let _ = ready_tx.try_send(.Err("Failed to register SOCKS5 relay listener in poller"))
         return
     }
 
@@ -658,14 +837,41 @@ pub fn run_proxy_reactor(
                     match acc {
                         .Err(_) => break
                         .Ok(cfd) => {
-                            let id = conns.len_linear()
                             let nc = ProxyConn {
-                                id,
+                                id: 0u64,
                                 client: .Some(move cfd),
                                 deadline_ns: now_ns + HEAD_TIMEOUT_NS,
                             }
-                            update_conn_interests(mut poller, mut nc)
-                            conns.push_linear(move nc)
+                            insert_accepted_conn(mut poller, mut conns, move nc)
+                        }
+                    }
+                }
+                continue
+            }
+            if ev.token.raw == SOCKS_LISTENER_TOKEN_RAW {
+                if socks_listener_opt is .Some(sfd) {
+                    loop {
+                        let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                            .Ok(std.sys.Net.accept_nonblocking(sfd)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match acc {
+                            .Err(_) => break
+                            .Ok(cfd) => {
+                                let nc = ProxyConn {
+                                    id: 0u64,
+                                    client: .Some(move cfd),
+                                    is_raw_socks: true,
+                                    is_loopback: false,
+                                }
+                                start_raw_socks_dial(mut nc, socks_port, now_ns)
+                                if nc.stage is .Closed {
+                                    drop_conn(mut poller, move nc)
+                                } else {
+                                    insert_accepted_conn(mut poller, mut conns, move nc)
+                                }
+                            }
                         }
                     }
                 }
@@ -677,7 +883,18 @@ pub fn run_proxy_reactor(
                 let is_client_ev = (rel % 2u64) == 0u64
                 if cid < conns.len_linear() {
                     if !(conns[cid].stage is .Closed) {
-                        step_conn_io(mut poller, mut conns[cid], socks_port, now_ns, is_client_ev, ev)
+                        step_conn_io(
+                            mut poller,
+                            mut conns[cid],
+                            http_port,
+                            socks_port,
+                            public_socks_port,
+                            now_ns,
+                            is_client_ev,
+                            ev,
+                            tx_counter,
+                            rx_counter,
+                        )
                         if !(conns[cid].stage is .Closed) {
                             update_conn_interests(mut poller, mut conns[cid])
                         }
@@ -721,6 +938,9 @@ pub fn run_proxy_reactor(
         drop_conn(mut poller, move pc)
     }
 
+    if socks_listener_opt is .Some(sfd) {
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(sfd))? } catch { std.sys.IoError { .. } => () }
+    }
     let _ = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(listener))? } catch { std.sys.IoError { .. } => () }
     waker_slot.with_mutex() { mut slot =>
         let prev = std.mem.replace(mut slot, .None)

@@ -1,5 +1,5 @@
 /// Console CLI entrypoint for Minimal SSH VPN (shares 100% of logic with `core`).
-/// Supports `--cli`, `--no-proxy`, `--verbose`, `--restore-proxy`, `--help`, and `SSH_VPN_ASKPASS_MODE=1`.
+/// Supports `--cli`, `--no-proxy`, `--verbose`, `--verify-host-key`, `--restore-proxy`, `--help`, and `SSH_VPN_ASKPASS_MODE=1`.
 namespace cli
 
 priv fn log_line(msg: str) needs { core.LocalClock, std.sys.Stdio } {
@@ -21,6 +21,7 @@ pub fn main() -> u8 {
         core.WinRegistry.Live,
         core.LocalClock.Live,
         core.IdnaCodec.Live,
+        core.SecretProtector.Live,
     } {
         if core.maybe_handle_askpass() {
             return 0u8
@@ -28,6 +29,7 @@ pub fn main() -> u8 {
 
         let no_proxy = false
         let verbose = false
+        let verify_host_key = false
         let restore_proxy = false
         let show_help = false
         let show_version = false
@@ -38,6 +40,7 @@ pub fn main() -> u8 {
                 .Some(a) => {
                     if a == "--no-proxy" { no_proxy = true }
                     else if a == "--verbose" { verbose = true }
+                    else if a == "--verify-host-key" { verify_host_key = true }
                     else if a == "--restore-proxy" { restore_proxy = true }
                     else if a == "--help" || a == "-h" { show_help = true }
                     else if a == "--version" || a == "-V" { show_version = true }
@@ -54,7 +57,7 @@ pub fn main() -> u8 {
         }
 
         if show_help {
-            let text = "${core.APP_NAME} v${core.APP_VERSION} (Blood native CLI)\n\nUsage:\n  ssh-vpn-cli.exe [--cli] [--no-proxy] [--verbose] [--restore-proxy] [--version] [--help]\n"
+            let text = "${core.APP_NAME} v${core.APP_VERSION} (Blood native CLI)\n\nUsage:\n  ssh-vpn-cli.exe [--cli] [--no-proxy] [--verbose] [--verify-host-key] [--restore-proxy] [--version] [--help]\n"
             let _ = try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
             return 0u8
         }
@@ -62,6 +65,7 @@ pub fn main() -> u8 {
         let app_dir = core.resolve_app_dir()
         let cfg_path = core.config_path_in(app_dir)
         let backup_path = core.backup_path_in(app_dir)
+        let known_hosts_path = core.known_hosts_path_in(app_dir)
         let win_proxy = core.WinProxyManager.new(backup_path)
         defer win_proxy.release()
 
@@ -79,13 +83,24 @@ pub fn main() -> u8 {
 
         let logger = core.SessionLogger.open(app_dir, "cli")
         defer logger.release()
+        let _ = core.harden_logs_dir(logger.dir_path())
         if logger.is_enabled() {
             log_line("Session log: ${logger.file_path()}")
         }
 
-        let cfg = core.load_config(cfg_path)
+        let (cfg, decrypt_failed) = core.load_config_secure(cfg_path)
+        if decrypt_failed {
+            logger.log("WARN", "CONFIG", "Saved DPAPI password could not be decrypted for this Windows user.")
+            log_line("Warning: saved DPAPI password could not be decrypted for this Windows user.")
+        }
+        if !cfg.password.is_empty() {
+            logger.set_redact_secret(cfg.password)
+        }
         if no_proxy {
             cfg.set_system_proxy = false
+        }
+        if verify_host_key {
+            cfg.verify_host_key = true
         }
         logger.log_config_summary(cfg)
 
@@ -123,7 +138,7 @@ pub fn main() -> u8 {
 
         scope {
             let worker_task = fork {
-                core.run_tunnel_worker(cfg_w, verbose, ssh_exe_opt, base_env, wp_w, sh_w, stop_ch, tx_w)
+                core.run_tunnel_worker(cfg_w, verbose, ssh_exe_opt, base_env, wp_w, sh_w, stop_ch, tx_w, known_hosts_path)
             }
 
             loop {
@@ -153,6 +168,7 @@ pub fn main() -> u8 {
                                 log_line("ACCOUNT: $summary")
                             }
                         }
+                        .AccountQuota { .. } => {}
                         .Ports { socks_port, http_port } => {
                             logger.log("INFO", "PROXY", "SOCKS5=127.0.0.1:$socks_port HTTP=127.0.0.1:$http_port")
                             log_line("PORTS: SOCKS5=127.0.0.1:$socks_port HTTP=127.0.0.1:$http_port")

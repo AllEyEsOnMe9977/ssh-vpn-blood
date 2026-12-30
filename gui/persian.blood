@@ -1,0 +1,320 @@
+/// Pure-Blood Persian/Arabic contextual reshaper and visual bidi line reorderer.
+/// Blood's Windows DirectWrite backend (`text_win.c`) currently shapes LTR-only (`isRightToLeft = FALSE`),
+/// so logical Persian strings must be reshaped into Arabic Presentation Forms (U+FB50..U+FEFC)
+/// and reordered visually (RTL runs reversed, embedded LTR/numeric runs kept forward, brackets mirrored).
+namespace gui
+
+priv struct ArabicForms {
+    iso: u32
+    fin: u32
+    ini: u32
+    med: u32
+}
+
+priv fn lookup_forms(cp: u32) -> Option<ArabicForms> {
+    match cp {
+        0x0621u32 => .Some(ArabicForms { iso: 0xFE80u32, fin: 0u32, ini: 0u32, med: 0u32 }) // ء
+        0x0622u32 => .Some(ArabicForms { iso: 0xFE81u32, fin: 0xFE82u32, ini: 0u32, med: 0u32 }) // آ
+        0x0623u32 => .Some(ArabicForms { iso: 0xFE83u32, fin: 0xFE84u32, ini: 0u32, med: 0u32 }) // أ
+        0x0624u32 => .Some(ArabicForms { iso: 0xFE85u32, fin: 0xFE86u32, ini: 0u32, med: 0u32 }) // ؤ
+        0x0625u32 => .Some(ArabicForms { iso: 0xFE87u32, fin: 0xFE88u32, ini: 0u32, med: 0u32 }) // إ
+        0x0626u32 => .Some(ArabicForms { iso: 0xFE89u32, fin: 0xFE8Au32, ini: 0xFE8Bu32, med: 0xFE8Cu32 }) // ئ
+        0x0627u32 => .Some(ArabicForms { iso: 0xFE8Du32, fin: 0xFE8Eu32, ini: 0u32, med: 0u32 }) // ا
+        0x0628u32 => .Some(ArabicForms { iso: 0xFE8Fu32, fin: 0xFE90u32, ini: 0xFE91u32, med: 0xFE92u32 }) // ب
+        0x0629u32 => .Some(ArabicForms { iso: 0xFE93u32, fin: 0xFE94u32, ini: 0u32, med: 0u32 }) // ة
+        0x062Au32 => .Some(ArabicForms { iso: 0xFE95u32, fin: 0xFE96u32, ini: 0xFE97u32, med: 0xFE98u32 }) // ت
+        0x062Bu32 => .Some(ArabicForms { iso: 0xFE99u32, fin: 0xFE9Au32, ini: 0xFE9Bu32, med: 0xFE9Cu32 }) // ث
+        0x062Cu32 => .Some(ArabicForms { iso: 0xFE9Du32, fin: 0xFE9Eu32, ini: 0xFE9Fu32, med: 0xFEA0u32 }) // ج
+        0x062Du32 => .Some(ArabicForms { iso: 0xFEA1u32, fin: 0xFEA2u32, ini: 0xFEA3u32, med: 0xFEA4u32 }) // ح
+        0x062Eu32 => .Some(ArabicForms { iso: 0xFEA5u32, fin: 0xFEA6u32, ini: 0xFEA7u32, med: 0xFEA8u32 }) // خ
+        0x062Fu32 => .Some(ArabicForms { iso: 0xFEA9u32, fin: 0xFEAAu32, ini: 0u32, med: 0u32 }) // د
+        0x0630u32 => .Some(ArabicForms { iso: 0xFEABu32, fin: 0xFEACu32, ini: 0u32, med: 0u32 }) // ذ
+        0x0631u32 => .Some(ArabicForms { iso: 0xFEADu32, fin: 0xFEAEu32, ini: 0u32, med: 0u32 }) // ر
+        0x0632u32 => .Some(ArabicForms { iso: 0xFEAFu32, fin: 0xFEB0u32, ini: 0u32, med: 0u32 }) // ز
+        0x0633u32 => .Some(ArabicForms { iso: 0xFEB1u32, fin: 0xFEB2u32, ini: 0xFEB3u32, med: 0xFEB4u32 }) // س
+        0x0634u32 => .Some(ArabicForms { iso: 0xFEB5u32, fin: 0xFEB6u32, ini: 0xFEB7u32, med: 0xFEB8u32 }) // ش
+        0x0635u32 => .Some(ArabicForms { iso: 0xFEB9u32, fin: 0xFEBAu32, ini: 0xFEBBu32, med: 0xFEBCu32 }) // ص
+        0x0636u32 => .Some(ArabicForms { iso: 0xFEBDu32, fin: 0xFEBEu32, ini: 0xFEBFu32, med: 0xFEC0u32 }) // ض
+        0x0637u32 => .Some(ArabicForms { iso: 0xFEC1u32, fin: 0xFEC2u32, ini: 0xFEC3u32, med: 0xFEC4u32 }) // ط
+        0x0638u32 => .Some(ArabicForms { iso: 0xFEC5u32, fin: 0xFEC6u32, ini: 0xFEC7u32, med: 0xFEC8u32 }) // ظ
+        0x0639u32 => .Some(ArabicForms { iso: 0xFEC9u32, fin: 0xFECAu32, ini: 0xFECBu32, med: 0xFECCu32 }) // ع
+        0x063Au32 => .Some(ArabicForms { iso: 0xFECDu32, fin: 0xFECEu32, ini: 0xFECFu32, med: 0xFED0u32 }) // غ
+        0x0641u32 => .Some(ArabicForms { iso: 0xFED1u32, fin: 0xFED2u32, ini: 0xFED3u32, med: 0xFED4u32 }) // ف
+        0x0642u32 => .Some(ArabicForms { iso: 0xFED5u32, fin: 0xFED6u32, ini: 0xFED7u32, med: 0xFED8u32 }) // ق
+        0x0643u32 => .Some(ArabicForms { iso: 0xFED9u32, fin: 0xFEDAu32, ini: 0xFEDBu32, med: 0xFEDCu32 }) // ك
+        0x0644u32 => .Some(ArabicForms { iso: 0xFEDDu32, fin: 0xFEDEu32, ini: 0xFEDFu32, med: 0xFEE0u32 }) // ل
+        0x0645u32 => .Some(ArabicForms { iso: 0xFEE1u32, fin: 0xFEE2u32, ini: 0xFEE3u32, med: 0xFEE4u32 }) // م
+        0x0646u32 => .Some(ArabicForms { iso: 0xFEE5u32, fin: 0xFEE6u32, ini: 0xFEE7u32, med: 0xFEE8u32 }) // ن
+        0x0647u32 => .Some(ArabicForms { iso: 0xFEE9u32, fin: 0xFEEAu32, ini: 0xFEEBu32, med: 0xFEECu32 }) // ه
+        0x0648u32 => .Some(ArabicForms { iso: 0xFEEDu32, fin: 0xFEEEu32, ini: 0u32, med: 0u32 }) // و
+        0x0649u32 => .Some(ArabicForms { iso: 0xFEEFu32, fin: 0xFEF0u32, ini: 0u32, med: 0u32 }) // ى
+        0x064Au32 => .Some(ArabicForms { iso: 0xFEF1u32, fin: 0xFEF2u32, ini: 0xFEF3u32, med: 0xFEF4u32 }) // ي
+        0x067Eu32 => .Some(ArabicForms { iso: 0xFB56u32, fin: 0xFB57u32, ini: 0xFB58u32, med: 0xFB59u32 }) // پ
+        0x0686u32 => .Some(ArabicForms { iso: 0xFB7Au32, fin: 0xFB7Bu32, ini: 0xFB7Cu32, med: 0xFB7Du32 }) // چ
+        0x0698u32 => .Some(ArabicForms { iso: 0xFB8Au32, fin: 0xFB8Bu32, ini: 0u32, med: 0u32 }) // ژ
+        0x06A9u32 => .Some(ArabicForms { iso: 0xFB8Eu32, fin: 0xFB8Fu32, ini: 0xFB90u32, med: 0xFB91u32 }) // ک
+        0x06AFu32 => .Some(ArabicForms { iso: 0xFB92u32, fin: 0xFB93u32, ini: 0xFB94u32, med: 0xFB95u32 }) // گ
+        0x06CCu32 => .Some(ArabicForms { iso: 0xFBFCu32, fin: 0xFBFDu32, ini: 0xFBFEu32, med: 0xFBFFu32 }) // ی
+        0x0640u32 => .Some(ArabicForms { iso: 0x0640u32, fin: 0x0640u32, ini: 0x0640u32, med: 0x0640u32 }) // tatweel
+        _ => .None
+    }
+}
+
+priv fn joins_prev(cp: u32) -> bool {
+    match lookup_forms(cp) {
+        .Some(f) => f.fin != 0u32
+        .None => false
+    }
+}
+
+priv fn joins_next(cp: u32) -> bool {
+    match lookup_forms(cp) {
+        .Some(f) => f.ini != 0u32
+        .None => false
+    }
+}
+
+priv fn is_transparent_mark(cp: u32) -> bool {
+    (cp >= 0x064Bu32 && cp <= 0x065Fu32) || cp == 0x0670u32
+}
+
+priv fn is_rtl_script(cp: u32) -> bool {
+    (cp >= 0x0600u32 && cp <= 0x06FFu32 && !(cp >= 0x0660u32 && cp <= 0x0669u32) && !(cp >= 0x06F0u32 && cp <= 0x06F9u32))
+        || (cp >= 0xFB50u32 && cp <= 0xFEFCu32)
+}
+
+priv fn is_ltr_strong(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+        || (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x0660u32 && cp <= 0x0669u32)
+        || (cp >= 0x06F0u32 && cp <= 0x06F9u32)
+}
+
+priv fn is_ltr_bridge(cp: u32) -> bool {
+    cp == 0x2Eu32 // '.'
+        || cp == 0x3Au32 // ':'
+        || cp == 0x2Fu32 // '/'
+        || cp == 0x2Du32 // '-'
+        || cp == 0x5Fu32 // '_'
+        || cp == 0x25u32 // '%'
+        || cp == 0x2Bu32 // '+'
+        || cp == 0x40u32 // '@'
+}
+
+priv fn mirror_bracket(cp: u32) -> u32 {
+    match cp {
+        0x28u32 => 0x29u32 // '(' -> ')'
+        0x29u32 => 0x28u32 // ')' -> '('
+        0x5Bu32 => 0x5Du32 // '[' -> ']'
+        0x5Du32 => 0x5Bu32 // ']' -> '['
+        0x7Bu32 => 0x7Du32 // '{' -> '}'
+        0x7Du32 => 0x7Bu32 // '}' -> '{'
+        0x3Cu32 => 0x3Eu32 // '<' -> '>'
+        0x3Eu32 => 0x3Cu32 // '>' -> '<'
+        _ => cp
+    }
+}
+
+priv fn lam_alef_ligature(second: u32, prev_joins: bool) -> Option<u32> {
+    match second {
+        0x0622u32 => .Some(if prev_joins { 0xFEF6u32 } else { 0xFEF5u32 }) // لآ
+        0x0623u32 => .Some(if prev_joins { 0xFEF8u32 } else { 0xFEF7u32 }) // لأ
+        0x0625u32 => .Some(if prev_joins { 0xFEFAu32 } else { 0xFEF9u32 }) // لإ
+        0x0627u32 => .Some(if prev_joins { 0xFEFCu32 } else { 0xFEFBu32 }) // لا
+        _ => .None
+    }
+}
+
+priv fn decode_all_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0u64
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        let u: u32 = dec.c
+        out.push(u)
+        at += dec.len
+    }
+    out
+}
+
+priv fn prev_non_mark(src: Vec<u32>, idx: u64) -> Option<u32> {
+    let j = idx
+    while j > 0u64 {
+        j -= 1u64
+        let c = src[j]
+        if is_transparent_mark(c) { continue }
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn next_non_mark(src: Vec<u32>, idx: u64) -> Option<u32> {
+    let j = idx + 1u64
+    while j < src.len() {
+        let c = src[j]
+        if is_transparent_mark(c) {
+            j += 1u64
+            continue
+        }
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn has_arabic_chars(src: Vec<u32>) -> bool {
+    for cp in src {
+        if is_rtl_script(cp) { return true }
+    }
+    false
+}
+
+/// Phase 1: convert logical Persian/Arabic scalars into contextual Presentation Forms
+/// (with `لا` ligatures and ZWNJ handling, stripping zero-width join breakers).
+priv fn reshape_arabic_scalars(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cp = src[i]
+        // ZWNJ breaks joining without rendering a glyph.
+        if cp == 0x200Cu32 {
+            i += 1u64
+            continue
+        }
+        let forms_opt = lookup_forms(cp)
+        let .Some(forms) = forms_opt else {
+            out.push(cp)
+            i += 1u64
+            continue
+        }
+
+        let prev_j = match prev_non_mark(src, i) {
+            .Some(p) => joins_next(p)
+            .None => false
+        }
+
+        // Check mandatory Lam-Alef ligature (`لا`, `لآ`, `لأ`, `لإ`).
+        if cp == 0x0644u32 {
+            if next_non_mark(src, i) is .Some(nxt) {
+                if lam_alef_ligature(nxt, prev_j) is .Some(lig) {
+                    // Only collapse if immediately adjacent (skipping no diacritics).
+                    if i + 1u64 < n && src[i + 1u64] == nxt {
+                        out.push(lig)
+                        i += 2u64
+                        continue
+                    }
+                }
+            }
+        }
+
+        let next_j = match next_non_mark(src, i) {
+            .Some(nx) => joins_prev(nx)
+            .None => false
+        }
+
+        let can_prev = prev_j && forms.fin != 0u32
+        let can_next = next_j && forms.ini != 0u32
+        let glyph = if can_prev && can_next {
+            forms.med
+        } else if can_prev {
+            forms.fin
+        } else if can_next {
+            forms.ini
+        } else {
+            forms.iso
+        }
+        out.push(glyph)
+        i += 1u64
+    }
+    out
+}
+
+priv fn has_more_ltr_ahead(src: Vec<u32>, from: u64) -> bool {
+    let j = from
+    while j < src.len() {
+        let c = src[j]
+        if c == 0x20u32 || is_ltr_bridge(c) {
+            j += 1u64
+            continue
+        }
+        return is_ltr_strong(c)
+    }
+    false
+}
+
+/// Reshape logical Persian/Arabic UTF-8 text into visually-ordered Unicode Presentation Forms
+/// suitable for LTR-only DirectWrite rendering inside Blood `pkg/ui`.
+/// Pure ASCII strings are returned untouched.
+pub fn shape_persian_visual(text: str) -> str {
+    if text.is_empty() {
+        return text.clone()
+    }
+    // Fast path: pure ASCII needs zero work.
+    let all_ascii = for i in 0u64..text.len() {
+        if text.byte(i) >= 128u8 { break false }
+    } else {
+        true
+    }
+    if all_ascii {
+        return text.clone()
+    }
+
+    let raw = decode_all_scalars(text)
+    if !has_arabic_chars(raw) {
+        return text.clone()
+    }
+
+    let shaped = reshape_arabic_scalars(raw)
+    let n = shaped.len()
+
+    // Segment into visual chunks: LTR spans (kept forward) vs single RTL/neutral scalars (reversed).
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let is_ltr_run: Vec<bool> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        let cp = shaped[i]
+        if is_ltr_strong(cp) {
+            let s_idx = i
+            i += 1u64
+            while i < n {
+                let c = shaped[i]
+                if is_ltr_strong(c) {
+                    i += 1u64
+                } else if (c == 0x20u32 || is_ltr_bridge(c)) && has_more_ltr_ahead(shaped, i + 1u64) {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            starts.push(s_idx)
+            ends.push(i)
+            is_ltr_run.push(true)
+        } else {
+            starts.push(i)
+            ends.push(i + 1u64)
+            is_ltr_run.push(false)
+            i += 1u64
+        }
+    }
+
+    // Emit chunks in reverse order (RTL base direction) for LTR DirectWrite presentation.
+    let out: str = ""
+    std.text.reserve(mut out, text.len() * 2u64)
+    let ci = starts.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let s_idx = starts[ci]
+        let e_idx = ends[ci]
+        if is_ltr_run[ci] {
+            for k in s_idx..e_idx {
+                std.text.push_scalar(mut out, shaped[k])
+            }
+        } else {
+            std.text.push_scalar(mut out, mirror_bracket(shaped[s_idx]))
+        }
+    }
+    out
+}

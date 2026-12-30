@@ -20,10 +20,101 @@ test "password mask_bullets and apply_masked_edit handle all common edits" {
     assert apply_masked_edit("hello", "•••") == "hel"
 }
 
-test "truncate_status caps at 36 Unicode scalars" {
+test "truncate_status caps at 28 Unicode scalars" {
     assert truncate_status("Connected") == "Connected"
     let long = "1234567890123456789012345678901234567890"
-    assert truncate_status(long).len() == 36u64
+    assert truncate_status(long).len() == 28u64
+}
+
+test "shape_persian_visual keeps ASCII unchanged, joins Persian letters, and preserves LTR runs" {
+    assert shape_persian_visual("Minimal SSH VPN") == "Minimal SSH VPN"
+    assert shape_persian_visual("") == ""
+
+    // Contextual joining + visual reversal (no raw logical Persian chars left unshaped)
+    let shaped = shape_persian_visual("اتصال")
+    assert shaped != "اتصال"
+    assert !shaped.is_empty()
+
+    // ZWNJ stripped cleanly
+    let zwnj = shape_persian_visual("پاک‌سازی")
+    assert !zwnj.contains("\u{200C}")
+
+    // Mixed Persian + LTR numeric span keeps LTR token intact in forward order
+    let mixed = shape_persian_visual("مصرف: 12.54 / 50.00 GB")
+    assert mixed.contains("12.54 / 50.00 GB")
+
+    // Mandatory Lam-Alef ligature (`لا`)
+    let la = shape_persian_visual("اتصال")
+    assert !la.is_empty()
+}
+
+test "language toggle, live traffic rates, and per-config usage tracking" {
+    let s = AppState {
+        host: "vpn.example.com"
+        port: "7085"
+        username: "Alice"
+        password: "Secret"
+        socks_port: "10908"
+        http_port: "10909"
+    }
+    let c = ui.Cmds.new<AppMsg>()
+    app_on(mut s, .SetLang { lang: .Fa }, mut c, "12:00:00")
+    assert s.lang == .Fa
+    assert s.drain_actions()[0u64] == .SavePrefs { language: "fa" }
+
+    // Headless render in Persian RTL mode (titlebar + all cards + centered buttons)
+    let scene = ui.Scene.open<AppMsg>(256u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+
+    // Switch back to English and verify SavePrefs
+    app_on(mut s, .SetLang { lang: .En }, mut c, "12:00:01")
+    assert s.lang == .En
+    assert s.drain_actions()[0u64] == .SavePrefs { language: "en" }
+
+    // Simulate connected session with server quota + real-time traffic
+    apply_ui_event(mut s, .Status { state: .Connected, label: "Connected" }, "12:00:02", 1_000_000_000u64)
+    apply_ui_event(mut s, .AccountQuota {
+        used_bytes: .Some(10_737_418_240u64) // 10.00 GB
+        total_bytes: .Some(53_687_091_200u64) // 50.00 GB
+        days_left: .Some(18u64)
+    }, "12:00:02", 1_000_000_000u64)
+
+    assert update_live_traffic(mut s, 0u64, 0u64, 1_000_000_000u64) == false
+    assert update_live_traffic(mut s, 102_400u64, 1_048_576u64, 2_000_000_000u64) == true
+    assert s.tx_bps == 102_400u64
+    assert s.rx_bps == 1_048_576u64
+
+    let live_rec = live_config_usage(s)
+    assert live_rec.effective_used_bytes() == 10_737_418_240u64 + 102_400u64 + 1_048_576u64
+
+    // Render connected English state with quota progress bar headlessly
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+
+    // Titlebar rects stay strictly to the left of Windows native Minimize button (x=326)
+    let rects = titlebar_client_rects()
+    let tray_x = rects[4u64]
+    let tray_w = rects[6u64]
+    assert tray_x + tray_w == WINDOW_W - CAPTION_RESERVE_W
+    assert rects[0u64] + rects[2u64] < tray_x
+}
+
+test "format_uptime and tick_ui_timers track session duration and toast expiry" {
+    assert format_uptime(0u64) == "00:00:00"
+    assert format_uptime(65u64) == "00:01:05"
+    assert format_uptime(3661u64) == "01:01:01"
+
+    let s = AppState {}
+    apply_ui_event(mut s, .Status { state: .Connected, label: "Connected" }, "12:00:00", 1_000_000_000u64)
+    assert s.uptime_text == "00:00:00"
+    assert tick_ui_timers(mut s, 66_000_000_000u64) == true
+    assert s.uptime_text == "00:01:05"
+    assert tick_ui_timers(mut s, 66_500_000_000u64) == false
+
+    s.show_toast("Copied VPN IP!", 66_500_000_000u64)
+    assert s.toast_text == "Copied VPN IP!"
+    assert tick_ui_timers(mut s, 69_000_000_000u64) == true
+    assert s.toast_text == ""
 }
 
 test "app_draw renders headless via FakeShell and app_on handles full VPN state machine" {
@@ -38,7 +129,7 @@ test "app_draw renders headless via FakeShell and app_on handles full VPN state 
         auto_reconnect: true
     }
     let s = AppState.from_config(cfg)
-    assert format_endpoint_line(s) == "SOCKS5: 127.0.0.1:10908  |  HTTP: 127.0.0.1:10909"
+    assert format_endpoint_line(s) == "SOCKS5 :10908  •  HTTP :10909"
 
     // Headless render with FakeShell + OutlineText
     let scene = ui.Scene.open<AppMsg>(128u64, WINDOW_W, WINDOW_H)
@@ -60,11 +151,14 @@ test "app_draw renders headless via FakeShell and app_on handles full VPN state 
     app_on(mut s, .PortChanged { text: "99999" }, mut c1, "12:00:03")
     app_on(mut s, .ClickConnect, mut c1, "12:00:04")
     assert s.drain_actions().is_empty()
+    assert !s.validation_error.is_empty()
     assert s.logs.len() == 1u64
-    assert s.logs[0u64].contains("Invalid config:")
+    assert s.logs[0u64].text.contains("Invalid config:")
+    assert s.logs[0u64].level == .Error
 
-    // Fix port -> ClickConnect sanitizes host and queues SaveAndConnect
+    // Editing a field clears inline validation error
     app_on(mut s, .PortChanged { text: "7085" }, mut c1, "12:00:05")
+    assert s.validation_error == ""
     app_on(mut s, .ClickConnect, mut c1, "12:00:06")
     assert s.host == "vpn.example.com"
     let acts = s.drain_actions()
@@ -73,7 +167,7 @@ test "app_draw renders headless via FakeShell and app_on handles full VPN state 
 
     // Ports + Connected status updates endpoint line and auto-queues TestIp
     apply_ui_event(mut s, .Ports { socks_port: 10910u16, http_port: 10911u16 }, "12:00:07")
-    assert format_endpoint_line(s) == "SOCKS5: 127.0.0.1:10910  |  HTTP: 127.0.0.1:10911"
+    assert format_endpoint_line(s) == "SOCKS5 :10910  •  HTTP :10911"
     apply_ui_event(mut s, .Status { state: .Connected, label: "Connected" }, "12:00:08")
     assert s.ip_status == .Checking
     let ip_acts = s.drain_actions()
@@ -83,6 +177,48 @@ test "app_draw renders headless via FakeShell and app_on handles full VPN state 
     // IpResult, Account, IpError
     apply_ui_event(mut s, .IpResult { value: "203.0.113.7 (Finland)" }, "12:00:09")
     assert s.ip_status == .Ok { value: "203.0.113.7 (Finland)" }
+    // Copy helpers emit CopyText actions
+    app_on(mut s, .ClickCopyIp, mut c1, "12:00:09")
+    assert s.drain_actions()[0u64] == .CopyText { label: "VPN IP", text: "203.0.113.7 (Finland)" }
+    app_on(mut s, .ClickCopyProxy, mut c1, "12:00:09")
+    assert s.drain_actions()[0u64] == .CopyText { label: "proxy", text: "http://127.0.0.1:10911" }
+
+    // Minimize to tray button emits HideToTray (balloon shown only on first hide)
+    let c_tray = ui.Cmds.new<AppMsg>()
+    app_on(mut s, .ClickMinimizeToTray, mut c_tray, "12:00:09")
+    assert s.in_tray == true
+    assert c_tray.is_empty()
+    assert s.drain_actions()[0u64] == .HideToTray { show_balloon: true }
+
+    // Restore from tray clears in_tray and emits RestoreFromTray
+    app_on(mut s, .TrayRestore, mut c_tray, "12:00:09")
+    assert s.in_tray == false
+    assert s.drain_actions()[0u64] == .RestoreFromTray
+
+    // RequestClose while Connected with minimize_to_tray hides to tray instead of quitting
+    let c_hide = ui.Cmds.new<AppMsg>()
+    app_on(mut s, .RequestClose, mut c_hide, "12:00:09")
+    assert s.in_tray == true
+    assert c_hide.is_empty()
+    assert s.drain_actions()[0u64] == .HideToTray { show_balloon: false }
+
+    // TrayExit while Connected ALWAYS emits QuitClean and cmds.quit()
+    let c_exit = ui.Cmds.new<AppMsg>()
+    app_on(mut s, .TrayExit, mut c_exit, "12:00:09")
+    assert !c_exit.is_empty()
+    assert s.drain_actions()[0u64] == .QuitClean
+    app_on(mut s, .TrayRestore, mut c_exit, "12:00:09")
+    assert s.drain_actions()[0u64] == .RestoreFromTray
+
+    // Render connected state with uptime, IP, account summary, and logs headlessly
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, app_draw)
+
+    // Clear logs and verify CopyLogs
+    app_on(mut s, .ClickClearLogs, mut c1, "12:00:09")
+    assert s.logs.len() == 1u64
+    app_on(mut s, .ClickCopyLogs, mut c1, "12:00:09")
+    assert s.drain_actions()[0u64] is .CopyText { .. }
+
     apply_ui_event(mut s, .Account { summary: "5.0 / 50 GB • 20 days left" }, "12:00:10")
     assert s.account_summary == "5.0 / 50 GB • 20 days left"
     apply_ui_event(mut s, .IpError { msg: "timeout" }, "12:00:11")

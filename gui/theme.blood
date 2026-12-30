@@ -1,46 +1,84 @@
-/// Exact dark-slate color palette and typography tokens matching `ssh_vpn.py:1070-1080`.
+/// Dark-slate color palette and typography tokens for Minimal SSH VPN v1.1.
 namespace gui
 
 pub const BG_HEX: u32 = 0x0f172au32
-pub const CARD_HEX: u32 = 0x1e293bu32
-pub const BORDER_HEX: u32 = 0x334155u32
+pub const TITLEBAR_HEX: u32 = 0x0b1220u32
+pub const CARD_HEX: u32 = 0x162033u32
+pub const CARD_INNER_HEX: u32 = 0x1e293bu32
+pub const BORDER_HEX: u32 = 0x2c3a50u32
+pub const BORDER_STRONG_HEX: u32 = 0x475569u32
 pub const TEXT_HEX: u32 = 0xf8fafcu32
 pub const MUTED_HEX: u32 = 0x94a3b8u32
+pub const SUBTLE_HEX: u32 = 0x64748bu32
 pub const ACCENT_HEX: u32 = 0x3b82f6u32
 pub const ACCENT_HOVER_HEX: u32 = 0x2563ebu32
+pub const ACCENT_TINT_HEX: u32 = 0x172554u32
 pub const GREEN_HEX: u32 = 0x22c55eu32
+pub const GREEN_TINT_HEX: u32 = 0x0e2a20u32
+pub const SKY_HEX: u32 = 0x38bdf8u32
 pub const AMBER_HEX: u32 = 0xf59e0bu32
 pub const AMBER_HOVER_HEX: u32 = 0xd97706u32
+pub const AMBER_TINT_HEX: u32 = 0x2a1f0eu32
 pub const RED_HEX: u32 = 0xef4444u32
 pub const RED_HOVER_HEX: u32 = 0xdc2626u32
+pub const RED_TINT_HEX: u32 = 0x2b1419u32
 pub const INPUT_BG_HEX: u32 = 0x0b1220u32
+pub const TRACK_HEX: u32 = 0x253247u32
 pub const LOG_TEXT_HEX: u32 = 0xcbd5e1u32
-pub const BTN_SEC_HOVER_HEX: u32 = 0x475569u32
+pub const LOG_OK_HEX: u32 = 0x86efacu32
+pub const LOG_WARN_HEX: u32 = 0xfcd34du32
+pub const LOG_ERR_HEX: u32 = 0xfca5a5u32
+pub const BTN_SEC_HOVER_HEX: u32 = 0x334155u32
+pub const BTN_SEC_PRESS_HEX: u32 = 0x475569u32
 
 pub fn col_bg() -> ui.Color { ui.Color.from_rgb(BG_HEX, 1.0) }
+pub fn col_titlebar() -> ui.Color { ui.Color.from_rgb(TITLEBAR_HEX, 1.0) }
 pub fn col_card() -> ui.Color { ui.Color.from_rgb(CARD_HEX, 1.0) }
+pub fn col_card_inner() -> ui.Color { ui.Color.from_rgb(CARD_INNER_HEX, 1.0) }
 pub fn col_border() -> ui.Color { ui.Color.from_rgb(BORDER_HEX, 1.0) }
+pub fn col_border_strong() -> ui.Color { ui.Color.from_rgb(BORDER_STRONG_HEX, 1.0) }
 pub fn col_text() -> ui.Color { ui.Color.from_rgb(TEXT_HEX, 1.0) }
 pub fn col_muted() -> ui.Color { ui.Color.from_rgb(MUTED_HEX, 1.0) }
+pub fn col_subtle() -> ui.Color { ui.Color.from_rgb(SUBTLE_HEX, 1.0) }
 pub fn col_accent() -> ui.Color { ui.Color.from_rgb(ACCENT_HEX, 1.0) }
 pub fn col_accent_hover() -> ui.Color { ui.Color.from_rgb(ACCENT_HOVER_HEX, 1.0) }
+pub fn col_accent_tint() -> ui.Color { ui.Color.from_rgb(ACCENT_TINT_HEX, 1.0) }
 pub fn col_green() -> ui.Color { ui.Color.from_rgb(GREEN_HEX, 1.0) }
+pub fn col_green_tint() -> ui.Color { ui.Color.from_rgb(GREEN_TINT_HEX, 1.0) }
+pub fn col_sky() -> ui.Color { ui.Color.from_rgb(SKY_HEX, 1.0) }
 pub fn col_amber() -> ui.Color { ui.Color.from_rgb(AMBER_HEX, 1.0) }
 pub fn col_amber_hover() -> ui.Color { ui.Color.from_rgb(AMBER_HOVER_HEX, 1.0) }
+pub fn col_amber_tint() -> ui.Color { ui.Color.from_rgb(AMBER_TINT_HEX, 1.0) }
 pub fn col_red() -> ui.Color { ui.Color.from_rgb(RED_HEX, 1.0) }
 pub fn col_red_hover() -> ui.Color { ui.Color.from_rgb(RED_HOVER_HEX, 1.0) }
+pub fn col_red_tint() -> ui.Color { ui.Color.from_rgb(RED_TINT_HEX, 1.0) }
 pub fn col_input_bg() -> ui.Color { ui.Color.from_rgb(INPUT_BG_HEX, 1.0) }
+pub fn col_track() -> ui.Color { ui.Color.from_rgb(TRACK_HEX, 1.0) }
 pub fn col_log_text() -> ui.Color { ui.Color.from_rgb(LOG_TEXT_HEX, 1.0) }
+pub fn col_log_ok() -> ui.Color { ui.Color.from_rgb(LOG_OK_HEX, 1.0) }
+pub fn col_log_warn() -> ui.Color { ui.Color.from_rgb(LOG_WARN_HEX, 1.0) }
+pub fn col_log_err() -> ui.Color { ui.Color.from_rgb(LOG_ERR_HEX, 1.0) }
 pub fn col_btn_sec_hover() -> ui.Color { ui.Color.from_rgb(BTN_SEC_HOVER_HEX, 1.0) }
+pub fn col_btn_sec_press() -> ui.Color { ui.Color.from_rgb(BTN_SEC_PRESS_HEX, 1.0) }
+pub fn col_titlebar_hover() -> ui.Color { ui.Color.from_rgb(0x1e293bu32, 1.0) }
+pub fn col_titlebar_press() -> ui.Color { ui.Color.from_rgb(0x334155u32, 1.0) }
 
-pub fn font_title() -> ui.Font { ui.Font.sized(18.0, ui.FACE_BOLD) }
-pub fn font_status() -> ui.Font { ui.Font.sized(12.0, ui.FACE_BOLD) }
+pub fn font_titlebar() -> ui.Font { ui.Font.sized(12.0, ui.FACE_BOLD) }
+pub fn font_badge() -> ui.Font { ui.Font.sized(9.5, ui.FACE_BOLD) }
+pub fn font_section() -> ui.Font { ui.Font.sized(10.0, ui.FACE_BOLD) }
+pub fn font_status() -> ui.Font { ui.Font.sized(11.0, ui.FACE_BOLD) }
 pub fn font_label() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
 pub fn font_input() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
-pub fn font_checkbox() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
-pub fn font_btn_lg() -> ui.Font { ui.Font.sized(13.0, ui.FACE_BOLD) }
-pub fn font_btn_md() -> ui.Font { ui.Font.sized(12.0, ui.FACE_BOLD) }
-pub fn font_btn_sm() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
-pub fn font_ip() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
-pub fn font_account() -> ui.Font { ui.Font.sized(10.5, ui.FACE_REGULAR) }
+pub fn font_checkbox() -> ui.Font { ui.Font.sized(11.5, ui.FACE_REGULAR) }
+pub fn font_btn_lg_c() -> ui.Font { ui.Font.aligned(13.0, ui.FACE_BOLD, .Center) }
+pub fn font_btn_md_c() -> ui.Font { ui.Font.aligned(12.0, ui.FACE_BOLD, .Center) }
+pub fn font_btn_sm_c() -> ui.Font { ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center) }
+pub fn font_btn_lang_c() -> ui.Font { ui.Font.aligned(10.5, ui.FACE_BOLD, .Center) }
+pub fn font_ip() -> ui.Font { ui.Font.sized(11.5, ui.FACE_BOLD) }
+pub fn font_metric() -> ui.Font {
+    ui.Font { size_pt: 11.0, face: ui.FACE_BOLD, explicit_face: true, tabular_digits: true }
+}
 pub fn font_mono() -> ui.Font { ui.Font.sized(10.5, ui.FACE_MONO) }
+pub fn font_mono_tab() -> ui.Font {
+    ui.Font { size_pt: 10.5, face: ui.FACE_MONO, explicit_face: true, tabular_digits: true }
+}

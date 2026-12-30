@@ -1,5 +1,5 @@
-/// OpenSSH stderr parsing: Persian quota banner extraction, host-key warning suppression,
-/// per-channel open failed filtering, and authentication failure detection.
+/// OpenSSH stderr parsing: Persian quota banner extraction (with numeric byte/day parsing),
+/// host-key warning suppression, per-channel open failed filtering, and auth/host-key failure detection.
 namespace core
 
 /// Parsed quota banner fields received from the SSH server on connect.
@@ -8,12 +8,18 @@ pub struct AccountInfo {
     pub days: str = ""
     pub used: str = ""
     pub total: str = ""
+    pub used_bytes: Option<u64> = .None
+    pub total_bytes: Option<u64> = .None
+    pub days_left: Option<u64> = .None
 }
 
 pub fn AccountInfo.clear(mut info: AccountInfo) {
     info.days = ""
     info.used = ""
     info.total = ""
+    info.used_bytes = .None
+    info.total_bytes = .None
+    info.days_left = .None
 }
 
 priv fn value_after_colon(line: str) -> str {
@@ -30,6 +36,124 @@ priv fn strip_trailing_gb(s: str) -> str {
     trimmed.clone()
 }
 
+/// Convert Persian (`۰-۹`, U+06F0..U+06F9) and Arabic-Indic (`٠-٩`, U+0660..U+0669) digits to ASCII.
+pub fn normalize_digits_ascii(raw: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, raw.len())
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        let cp: u32 = dec.c
+        if cp >= 0x06F0u32 && cp <= 0x06F9u32 {
+            let d = (cp - 0x06F0u32).to_u8() + '0'
+            std.text.push_byte(mut out, d)
+        } else if cp >= 0x0660u32 && cp <= 0x0669u32 {
+            let d = (cp - 0x0660u32).to_u8() + '0'
+            std.text.push_byte(mut out, d)
+        } else if cp == 0x066Bu32 || cp == 0x002Fu32 {
+            // Arabic decimal separator U+066B or Persian slash decimal separator -> '.'
+            std.text.push_byte(mut out, '.')
+        } else {
+            out.push(raw[at..at + dec.len])
+        }
+        at += dec.len
+    }
+    out
+}
+
+/// Parse an integer count of days from banner strings like `"18"`, `"۱۸ روز"`, or `"18 days"`.
+pub fn parse_days_value(raw: str) -> Option<u64> {
+    let norm = normalize_digits_ascii(raw)
+    let started = false
+    let acc: u64 = 0u64
+    for i in 0u64..norm.len() {
+        let b = norm.byte(i)
+        if b >= '0' && b <= '9' {
+            started = true
+            let d = (b - '0').to_u64()
+            if acc <= 100_000u64 {
+                acc = acc * 10u64 + d
+            }
+        } else if started {
+            break
+        }
+    }
+    if started { .Some(acc) } else { .None }
+}
+
+/// Parse a size string like `"12.5 GB"`, `"450 MB"`, `"۵۰ گیگابایت"`, or `"1.2 TB"` into exact bytes (IEC 1024^n).
+pub fn parse_size_to_bytes(raw: str) -> Option<u64> {
+    let norm = normalize_digits_ascii(raw)
+    let low = std.text.ascii_lower_str(norm)
+
+    let started = false
+    let in_frac = false
+    let int_part: u64 = 0u64
+    let frac_part: u64 = 0u64
+    let frac_scale: u64 = 1u64
+    let unit_start: u64 = low.len()
+
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if b >= '0' && b <= '9' {
+            started = true
+            let d = (b - '0').to_u64()
+            if !in_frac {
+                if int_part <= 100_000_000u64 {
+                    int_part = int_part * 10u64 + d
+                }
+            } else if frac_scale < 1_000_000u64 {
+                frac_part = frac_part * 10u64 + d
+                frac_scale = frac_scale * 10u64
+            }
+        } else if b == '.' && started && !in_frac {
+            in_frac = true
+        } else if b == ',' && started {
+            // Thousands separator in ASCII formatted sizes (ignore).
+        } else if started {
+            unit_start = i
+            break
+        }
+    }
+    if !started {
+        return .None
+    }
+
+    let unit_str = low[unit_start..low.len()].trim()
+    let mult: u64 = if unit_str.starts_with("tb")
+        || unit_str.starts_with("tib")
+        || unit_str == "t"
+        || unit_str.contains("ترا") {
+        1_099_511_627_776u64
+    } else if unit_str.starts_with("gb")
+        || unit_str.starts_with("gib")
+        || unit_str == "g"
+        || unit_str.contains("گیگ") {
+        1_073_741_824u64
+    } else if unit_str.starts_with("mb")
+        || unit_str.starts_with("mib")
+        || unit_str == "m"
+        || unit_str.contains("مگ") {
+        1_048_576u64
+    } else if unit_str.starts_with("kb")
+        || unit_str.starts_with("kib")
+        || unit_str == "k"
+        || unit_str.contains("کیلو") {
+        1_024u64
+    } else {
+        1u64
+    }
+
+    let base_bytes = int_part * mult
+    // Avoid overflow when multiplying frac_part * mult: scale in safe f64 space.
+    let frac_bytes: u64 = if frac_part > 0u64 && frac_scale > 1u64 {
+        ((frac_part.to_f64() / frac_scale.to_f64()) * mult.to_f64()).to_u64()
+    } else {
+        0u64
+    }
+    .Some(base_bytes + frac_bytes)
+}
+
 /// Update `info` from one trimmed SSH stderr line. Returns `.Some(summary)` if account info changed.
 pub fn parse_account_banner(mut info: AccountInfo, line: str) -> Option<str> {
     let updated = false
@@ -37,18 +161,21 @@ pub fn parse_account_banner(mut info: AccountInfo, line: str) -> Option<str> {
         let val = value_after_colon(line)
         if !val.is_empty() {
             info.days = val
+            info.days_left = parse_days_value(info.days)
             updated = true
         }
     } else if line.contains("حجم مصرف") {
         let val = value_after_colon(line)
         if !val.is_empty() {
             info.used = val
+            info.used_bytes = parse_size_to_bytes(info.used)
             updated = true
         }
     } else if line.contains("حجم کل") {
         let val = value_after_colon(line)
         if !val.is_empty() {
             info.total = val
+            info.total_bytes = parse_size_to_bytes(info.total)
             updated = true
         }
     }
@@ -103,4 +230,11 @@ pub fn is_channel_open_failed(line: str) -> bool {
 pub fn is_auth_failure(lines: Vec<str>) -> bool {
     let joined = std.text.ascii_lower_str(std.text.join(lines, " "))
     joined.contains("permission denied") || joined.contains("authentication failed")
+}
+
+/// Returns `true` if recent SSH stderr lines indicate a host key mismatch (MITM warning — never auto-reconnect).
+pub fn is_host_key_mismatch(lines: Vec<str>) -> bool {
+    let joined = std.text.ascii_lower_str(std.text.join(lines, " "))
+    joined.contains("remote host identification has changed")
+        || joined.contains("host key verification failed")
 }
