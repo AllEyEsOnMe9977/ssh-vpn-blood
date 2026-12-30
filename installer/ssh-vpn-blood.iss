@@ -500,9 +500,9 @@ begin
     PurgeData := HasPurgeFlag();
     if (not PurgeData) and (not UninstallSilent()) then
     begin
-      if FileExists(AddBackslash(AppDir) + 'config.json') or DirExists(AddBackslash(AppDir) + 'logs') then
+      if FileExists(AddBackslash(AppDir) + 'config.json') or FileExists(AddBackslash(AppDir) + 'usage.json') or DirExists(AddBackslash(AppDir) + 'logs') then
       begin
-        PurgeData := MsgBox('Do you also want to delete your saved VPN configuration (config.json) and session logs (logs\)?' + #13#10 + #13#10 +
+        PurgeData := MsgBox('Do you also want to delete your saved VPN configuration (config.json), usage history (usage.json), and session logs (logs\)?' + #13#10 + #13#10 +
                             'Choose No to keep them for future reinstalls.',
                             mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
       end;
@@ -511,6 +511,8 @@ begin
     if PurgeData then
     begin
       DeleteFile(AddBackslash(AppDir) + 'config.json');
+      DeleteFile(AddBackslash(AppDir) + 'usage.json');
+      DeleteFile(AddBackslash(AppDir) + 'known_hosts');
       DeleteFile(AddBackslash(AppDir) + 'proxy_backup.json');
       DelTree(AddBackslash(AppDir) + 'logs', True, True, True);
       RemoveDir(AppDir);
