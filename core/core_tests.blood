@@ -625,3 +625,20 @@ test "run_tunnel_worker emits Disconnected on user stop and preserves error labe
         assert last_label.contains("OpenSSH")
     }
 }
+
+test "app identity and SemVer version constants are valid" {
+    assert APP_NAME == "Minimal SSH VPN"
+    let parts = APP_VERSION.split(".")
+    assert parts.len() == 3u64
+    for part in parts {
+        assert !part.is_empty()
+        let parsed = try {
+            std.num.parse_u64(part)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+            std.Overflow { .. } => false
+        }
+        assert parsed
+    }
+}

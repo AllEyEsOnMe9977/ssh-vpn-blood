@@ -237,8 +237,12 @@ pub fn app_draw(s: AppState, mut v: ui.View<AppMsg>) {
         // 1. Header & status bar
         let hdr_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 14.0) })
         v.row("header", ui.Box { align: .Center, style: hdr_st }) { mut v =>
-            let title_st = v.style(ui.Style { color: .Some(col_text()), font: font_title() })
-            v.text("title", "Minimal SSH VPN", title_st)
+            v.row("title_wrap", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                let title_st = v.style(ui.Style { color: .Some(col_text()), font: font_title() })
+                v.text("title", "Minimal SSH VPN", title_st)
+                let ver_st = v.style(ui.Style { color: .Some(col_muted()), font: font_label() })
+                v.text("version", "v${core.APP_VERSION}", ver_st)
+            }
             v.space()
             let dot_col = match s.tunnel_state {
                 .Connected => col_green()

@@ -8,4 +8,11 @@ Package {
     deps: [
         Dep { name: "core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true },
     ]
+    windows: Windows {
+        icon: "app.ico"
+        product: "Minimal SSH VPN CLI"
+        description: "Native Windows SSH VPN Console CLI (Blood)"
+        company: "AllEyEsOnMe9977"
+        copyright: "2026 AllEyEsOnMe9977"
+    }
 }

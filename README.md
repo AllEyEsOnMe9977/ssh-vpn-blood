@@ -25,17 +25,42 @@ Native Windows desktop rewrite of `ssh-vpn-client` in the **Blood** programming 
 - **`gui/`** — Native Blood desktop interface (`pkg/ui` + `pkg/ui/app`) with exact dark-slate palette, masked password bullet input + Show/Hide toggle, **Logs** folder button, structured Tunnel & IP-check actors, `ClosePolicy.Ask` / `WM_ENDSESSION` clean teardown, and headless `ui.FakeShell` tests.
 - **`cli/`** — Thin console CLI sharing `core`, with `std.sys.Signals.Live` (`SIGINT`/`SIGTERM`) clean shutdown.
 
+## Installation
+
+Download the latest release from [GitHub Releases](https://github.com/AllEyEsOnMe9977/ssh-vpn-blood/releases):
+
+- **`Minimal-SSH-VPN-Setup-v<version>-x64.exe`** — Blood-themed dark-slate Windows installer (Inno Setup 6):
+  - **Per-user zero-UAC install** (`%LOCALAPPDATA%\Programs\Minimal SSH VPN`) so `config.json` and `logs\` stay writable and private.
+  - **Component selection**: Desktop GUI (required) + Console CLI (`ssh-vpn-cli.exe`, optional).
+  - **Optional tasks**: Desktop shortcut, add install folder to user `PATH`, launch on Windows startup.
+  - **Robust lifecycle**: checks for Windows OpenSSH Client, warns on downgrades, verifies destination writability, gracefully closes running instances before updating, preserves `config.json` and `logs\` on upgrade, restores Windows system proxy on uninstall *only* if `proxy_backup.json` exists, and asks before deleting user data (or pass `/PURGE`).
+- **`Minimal-SSH-VPN-v<version>-win-x64-portable.zip`** — Standalone portable bundle (`ssh-vpn.exe`, `ssh-vpn-cli.exe`, `README.md`, `VERSION`).
+- **`SHA256SUMS.txt`** — SHA-256 checksums for all release artifacts.
+
+## Versioning & Releases
+
+Application version follows SemVer (`X.Y.Z`) with a single source of truth in [`VERSION`](VERSION), synchronized across `core/version.blood`, `core/package.blood`, `gui/package.blood`, and `cli/package.blood` by `scripts/release.ps1`:
+
+```powershell
+# Build, verify, and package using current VERSION
+.\scripts\release.ps1
+
+# Bump version across all manifests, build, test, and package
+.\scripts\release.ps1 -Version 1.1.0
+```
+
 ## Usage
 
 ### GUI
-Double-click `dist\ssh-vpn.exe` (no console window, no `.vbs` wrapper needed).
+Double-click `ssh-vpn.exe` (no console window, no `.vbs` wrapper needed).
 
 ### CLI
 ```powershell
-.\dist\ssh-vpn-cli.exe              # Connect & enable Windows system proxy
-.\dist\ssh-vpn-cli.exe --no-proxy   # Local SOCKS5/HTTP proxy only (do not touch system proxy)
-.\dist\ssh-vpn-cli.exe --verbose    # Include routine per-channel OpenSSH stderr messages
-.\dist\ssh-vpn-cli.exe --restore-proxy # Restore proxy settings from proxy_backup.json (or disable)
+ssh-vpn-cli.exe                  # Connect & enable Windows system proxy
+ssh-vpn-cli.exe --no-proxy       # Local SOCKS5/HTTP proxy only (do not touch system proxy)
+ssh-vpn-cli.exe --verbose        # Include routine per-channel OpenSSH stderr messages
+ssh-vpn-cli.exe --restore-proxy  # Restore proxy settings from proxy_backup.json (or disable)
+ssh-vpn-cli.exe --version        # Print application name and SemVer version
 ```
 
 ## Build & Test

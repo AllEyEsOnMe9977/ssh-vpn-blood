@@ -2,6 +2,7 @@
 /// SSH tunnel supervisor, banner parser, and IP checker.
 Package {
     name: "core"
+    version: "1.0.0"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     ffi: .Some { value: Ffi {

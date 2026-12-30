@@ -1,5 +1,7 @@
 # Build outputs, runtime credentials, logs, and shortcuts
 dist/
+release/
+installer/Output/
 config.json
 proxy_backup.json
 logs/

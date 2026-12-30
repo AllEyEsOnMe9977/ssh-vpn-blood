@@ -18,9 +18,10 @@ Package {
         }
     } }
     windows: Windows {
+        icon: "app.ico"
         product: "Minimal SSH VPN"
         description: "Native Windows SSH VPN Client (Blood)"
-        company: "Minimal SSH VPN"
-        copyright: "2026"
+        company: "AllEyEsOnMe9977"
+        copyright: "2026 AllEyEsOnMe9977"
     }
 }

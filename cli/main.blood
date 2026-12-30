@@ -30,6 +30,7 @@ pub fn main() -> u8 {
         let verbose = false
         let restore_proxy = false
         let show_help = false
+        let show_version = false
 
         let i: u64 = 0u64
         loop {
@@ -39,14 +40,21 @@ pub fn main() -> u8 {
                     else if a == "--verbose" { verbose = true }
                     else if a == "--restore-proxy" { restore_proxy = true }
                     else if a == "--help" || a == "-h" { show_help = true }
+                    else if a == "--version" || a == "-V" { show_version = true }
                     i += 1u64
                 }
                 .None => break
             }
         }
 
+        if show_version {
+            let text = "${core.APP_NAME} v${core.APP_VERSION} (Blood native CLI)\n"
+            let _ = try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+            return 0u8
+        }
+
         if show_help {
-            let text = "Minimal SSH VPN (Blood native CLI)\n\nUsage:\n  ssh-vpn-cli.exe [--cli] [--no-proxy] [--verbose] [--restore-proxy] [--help]\n"
+            let text = "${core.APP_NAME} v${core.APP_VERSION} (Blood native CLI)\n\nUsage:\n  ssh-vpn-cli.exe [--cli] [--no-proxy] [--verbose] [--restore-proxy] [--version] [--help]\n"
             let _ = try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
             return 0u8
         }

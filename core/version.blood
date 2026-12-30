@@ -1,0 +1,6 @@
+/// Single-source application identity and SemVer version constants.
+/// Keep synchronized with repo root `VERSION` via `scripts/release.ps1`.
+namespace core
+
+pub const APP_NAME: str = "Minimal SSH VPN"
+pub const APP_VERSION: str = "1.0.0"
